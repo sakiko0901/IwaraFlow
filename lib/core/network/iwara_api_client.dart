@@ -622,7 +622,7 @@ class IwaraApiClient {
         'body': body.trim(),
         'rulesAgreement': rulesAgreement,
         if (trimmedParent != null && trimmedParent.isNotEmpty)
-          'parent': trimmedParent,
+          'parentId': trimmedParent,
       },
       site: site,
       cancelToken: cancelToken,
@@ -646,7 +646,7 @@ class IwaraApiClient {
         'body': body.trim(),
         'rulesAgreement': rulesAgreement,
         if (trimmedParent != null && trimmedParent.isNotEmpty)
-          'parent': trimmedParent,
+          'parentId': trimmedParent,
       },
       site: site,
       cancelToken: cancelToken,

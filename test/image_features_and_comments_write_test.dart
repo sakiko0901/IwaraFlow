@@ -327,7 +327,7 @@ void main() {
           return _jsonBody({
             'id': 'c_new',
             'body': (options.data as Map)['body'],
-            'parent': (options.data as Map)['parent'],
+            'parentId': (options.data as Map)['parentId'],
           });
         }
         if (options.method == 'POST' && path == '/image/img1/comments') {
@@ -408,6 +408,42 @@ void main() {
       expect(req.uri.queryParameters['query'], startsWith('miku '));
     });
 
+    for (final image in [false, true]) {
+      final kind = image ? 'image' : 'video';
+      test('$kind replies use parentId only for non-empty POST parents', () async {
+        Future<void> send(String? parentId) async {
+          if (image) {
+            await api.postImageComment('img1', body: 'Hi', parentId: parentId);
+          } else {
+            await api.postVideoComment('v1', body: 'Hi', parentId: parentId);
+          }
+        }
+
+        await send('  p1  ');
+        expect(adapter.requests.last.data, {
+          'body': 'Hi',
+          'rulesAgreement': true,
+          'parentId': 'p1',
+        });
+        for (final root in [null, '  ']) {
+          await send(root);
+          expect(adapter.requests.last.data, {
+            'body': 'Hi',
+            'rulesAgreement': true,
+          });
+        }
+
+        if (image) {
+          await api.fetchImageComments('img1', parentId: 'p1');
+        } else {
+          await api.fetchVideoComments('v1', parentId: 'p1');
+        }
+        final params = adapter.requests.last.uri.queryParameters;
+        expect(params['parent'], 'p1');
+        expect(params.containsKey('parentId'), isFalse);
+      });
+    }
+
     test('video/image comments write, edit, delete, and video like APIs', () async {
       final posted = await api.postVideoComment(
         'v1',
@@ -417,7 +453,7 @@ void main() {
       expect(posted.id, 'c_new');
       final postBody = adapter.requests.last.data as Map<String, dynamic>;
       expect(postBody['rulesAgreement'], isTrue);
-      expect(postBody['parent'], 'p1');
+      expect(postBody['parentId'], 'p1');
 
       final imgPosted = await api.postImageComment('img1', body: 'Great pic');
       expect(imgPosted.id, 'ic_new');
