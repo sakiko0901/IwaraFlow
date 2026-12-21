@@ -236,10 +236,10 @@ class _AccountProfileSheet extends StatelessWidget {
                 title: Text(auth.isSyncingFollowing ? '正在同步关注…' : '同步云端关注'),
                 onTap: busy
                     ? null
-                    : () => perform(
-                        () async =>
-                            '已同步 ${await auth.syncCloudFollowing()} 位创作者',
-                      ),
+                    : () => perform(() async {
+                        await auth.syncCloudFollowing();
+                        return auth.formatFollowingSyncSummary();
+                      }),
               ),
               ListTile(
                 leading: Icon(

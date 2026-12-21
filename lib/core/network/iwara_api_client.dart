@@ -696,6 +696,32 @@ class IwaraApiClient {
     );
   }
 
+  /// 点赞图片。
+  Future<void> likeImage(
+    String imageId, {
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    await _post(
+      _apiUri('/image/${Uri.encodeComponent(imageId.trim())}/like'),
+      site: site,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// 取消点赞图片。
+  Future<void> unlikeImage(
+    String imageId, {
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    await _delete(
+      _apiUri('/image/${Uri.encodeComponent(imageId.trim())}/like'),
+      site: site,
+      cancelToken: cancelToken,
+    );
+  }
+
   /// 删除自己发表的评论。
   Future<void> deleteComment(
     String commentId, {

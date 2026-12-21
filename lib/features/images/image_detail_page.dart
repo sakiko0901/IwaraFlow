@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -7,9 +9,11 @@ import 'package:iwara_flow/core/network/iwara_api_client.dart';
 import 'package:iwara_flow/core/utils/format_utils.dart';
 import 'package:iwara_flow/data/models/image_post.dart';
 import 'package:iwara_flow/data/models/video.dart';
+import 'package:iwara_flow/data/services/auth_service.dart';
 import 'package:iwara_flow/data/services/blocklist_service.dart';
 import 'package:iwara_flow/data/services/tag_dictionary_service.dart';
 import 'package:iwara_flow/data/services/user_library_service.dart';
+import 'package:iwara_flow/features/auth/login_page.dart';
 import 'package:iwara_flow/features/library/library_pages.dart';
 import 'package:iwara_flow/features/player/video_comments_controller.dart';
 import 'package:iwara_flow/features/player/widgets/video_comments_view.dart';
@@ -48,6 +52,67 @@ class _ImageDetailPageState extends State<ImageDetailPage>
   List<ImagePostItem> _related = const <ImagePostItem>[];
   String? _error;
   bool _challenge = false, _loading = true;
+  bool? _likedOverride;
+  int _likeDelta = 0;
+  bool _likeBusy = false;
+
+  AuthService? _tryReadAuth(BuildContext context) {
+    try {
+      return context.read<AuthService?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _toggleLike(BuildContext context) async {
+    final api = context.read<IwaraApiClient>();
+    final messenger = ScaffoldMessenger.of(context);
+    final auth = _tryReadAuth(context);
+    if (auth == null || !auth.isLoggedIn) {
+      final loggedIn = await openLogin(context);
+      if (loggedIn != true || !mounted) return;
+    }
+    if (_likeBusy) return;
+    final currentLiked = _likedOverride ?? _post.liked;
+    final nextLiked = !currentLiked;
+    setState(() {
+      _likeBusy = true;
+      _likedOverride = nextLiked;
+      _likeDelta += nextLiked ? 1 : -1;
+    });
+    try {
+      if (nextLiked) {
+        await api.likeImage(_post.id, site: widget.site);
+      } else {
+        await api.unlikeImage(_post.id, site: widget.site);
+      }
+    } on CloudflareChallengeException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _likedOverride = currentLiked;
+        _likeDelta -= nextLiked ? 1 : -1;
+      });
+      messenger.showSnackBar(SnackBar(content: Text(e.message)));
+    } on IwaraApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _likedOverride = currentLiked;
+        _likeDelta -= nextLiked ? 1 : -1;
+      });
+      messenger.showSnackBar(SnackBar(content: Text('点赞操作失败：${e.message}')));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _likedOverride = currentLiked;
+        _likeDelta -= nextLiked ? 1 : -1;
+      });
+      messenger.showSnackBar(
+        const SnackBar(content: Text('点赞操作失败，请稍后重试')),
+      );
+    } finally {
+      if (mounted) setState(() => _likeBusy = false);
+    }
+  }
 
   @override
   void initState() {
@@ -86,6 +151,8 @@ class _ImageDetailPageState extends State<ImageDetailPage>
       );
       if (!mounted) return;
       _post = detail;
+      _likedOverride = null;
+      _likeDelta = 0;
       _commentsController.syncInitialCount(detail.numComments);
       context.read<TagDictionaryService?>()?.registerObservedTags(detail.tags);
       try {
@@ -233,10 +300,21 @@ class _ImageDetailPageState extends State<ImageDetailPage>
                             : Tooltip(
                                 message: '点击关注，长按可屏蔽该 UP 主',
                                 child: FilledButton.tonal(
-                                  onPressed: () => library.toggleFollow(
-                                    author,
-                                    widget.site,
-                                  ),
+                                  onPressed: () async {
+                                    final messenger = ScaffoldMessenger.of(
+                                      context,
+                                    );
+                                    await library.toggleFollow(
+                                      author,
+                                      widget.site,
+                                    );
+                                    final err = library.lastFollowSyncError;
+                                    if (err != null && messenger.mounted) {
+                                      messenger.showSnackBar(
+                                        SnackBar(content: Text(err)),
+                                      );
+                                    }
+                                  },
                                   onLongPress: blocklist == null
                                       ? null
                                       : () => showToggleBlockAuthorDialog(
@@ -255,6 +333,151 @@ class _ImageDetailPageState extends State<ImageDetailPage>
                               ),
                       ),
                     Text(_post.displayTitle, style: theme.textTheme.titleLarge),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.remove_red_eye_outlined,
+                              size: 14,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              FormatUtils.formatCount(_post.numViews),
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.collections_outlined,
+                              size: 14,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '${_post.effectiveImageCount} 张',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: InkWell(
+                            key: const ValueKey<String>('image_like_button'),
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => _toggleLike(context),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    (_likedOverride ?? _post.liked)
+                                        ? Icons.thumb_up_rounded
+                                        : Icons.thumb_up_outlined,
+                                    size: 22,
+                                    color: (_likedOverride ?? _post.liked)
+                                        ? theme.colorScheme.primary
+                                        : theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    (_post.numLikes + _likeDelta) > 0
+                                        ? FormatUtils.formatCount(
+                                            math.max(
+                                              0,
+                                              _post.numLikes + _likeDelta,
+                                            ),
+                                          )
+                                        : '点赞',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: (_likedOverride ?? _post.liked)
+                                          ? theme.colorScheme.primary
+                                          : theme.colorScheme.onSurfaceVariant,
+                                      fontWeight:
+                                          (_likedOverride ?? _post.liked)
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => _tabController.animateTo(1),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.chat_bubble_outline_rounded,
+                                    size: 22,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    commentCount > 0
+                                        ? FormatUtils.formatCount(commentCount)
+                                        : '评论',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: _original,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.open_in_new_rounded,
+                                    size: 22,
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '原站',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                     if ((_post.body ?? '').trim().isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10),

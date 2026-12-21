@@ -10,12 +10,15 @@ import 'package:iwara_flow/core/storage/app_database.dart';
 import 'package:iwara_flow/core/storage/settings_store.dart';
 import 'package:iwara_flow/data/models/block_rule.dart';
 import 'package:iwara_flow/data/models/comment.dart';
+import 'package:iwara_flow/data/models/image_post.dart';
 import 'package:iwara_flow/data/models/timeline_filter.dart';
 import 'package:iwara_flow/data/models/video.dart';
 import 'package:iwara_flow/data/services/auth_service.dart';
 import 'package:iwara_flow/data/services/blocklist_service.dart';
 import 'package:iwara_flow/data/services/tag_dictionary_service.dart';
+import 'package:iwara_flow/data/services/user_library_service.dart';
 import 'package:iwara_flow/features/discover/discover_controller.dart';
+import 'package:iwara_flow/features/images/image_detail_page.dart';
 import 'package:iwara_flow/features/player/video_comments_controller.dart';
 import 'package:iwara_flow/features/player/widgets/video_comments_view.dart';
 import 'package:iwara_flow/features/rankings/rankings_controller.dart';
@@ -573,4 +576,164 @@ void main() {
     controller.dispose();
     auth.dispose();
   });
+
+  testWidgets('ImageDetailPage supports like, unlike, and rollback on failure', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late SettingsStore settings;
+    late _FakeImageDetailApiClient api;
+    late AuthService auth;
+    late UserLibraryService library;
+    late BlocklistService blocklist;
+
+    await tester.runAsync(() async {
+      settings = await SettingsStore.create();
+      await settings.setAuthAccessToken(_validJwt());
+      await settings.setAuthUserJson(
+        jsonEncode({'id': 'me', 'name': 'Me', 'username': 'me'}),
+      );
+      await settings.setAuthProfileJson(
+        jsonEncode({
+          'user': {'id': 'me', 'name': 'Me', 'username': 'me'},
+        }),
+      );
+      api = _FakeImageDetailApiClient(settings: settings);
+      library = UserLibraryService(InMemoryUserLibraryStore());
+      await library.init();
+      blocklist = BlocklistService(_MemBlockStore());
+      await blocklist.init();
+      auth = AuthService(apiClient: api, settings: settings, userLibrary: library);
+      library.bindRemoteSync(apiClient: api, authService: auth);
+      await auth.init();
+    });
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<SettingsStore>.value(value: settings),
+          Provider<IwaraApiClient>.value(value: api),
+          ChangeNotifierProvider<AuthService>.value(value: auth),
+          ChangeNotifierProvider<UserLibraryService>.value(value: library),
+          ChangeNotifierProvider<BlocklistService>.value(value: blocklist),
+        ],
+        child: MaterialApp(
+          home: ImageDetailPage(
+            post: const ImagePostItem(
+              id: 'img_like_1',
+              title: 'Sample Gallery',
+              numLikes: 10,
+              numViews: 120,
+              numImages: 3,
+              liked: false,
+            ),
+            site: IwaraSite.main,
+            onTagSelected: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final likeBtn = find.byKey(const ValueKey<String>('image_like_button'));
+    expect(likeBtn, findsOneWidget);
+    expect(find.text('10'), findsOneWidget);
+
+    // 1. 点赞成功 -> POST + 计数 +1
+    await tester.tap(likeBtn);
+    await tester.pumpAndSettle();
+    expect(api.likeCalls, ['img_like_1']);
+    expect(find.text('11'), findsOneWidget);
+
+    // 2. 取消点赞成功 -> DELETE + 计数 -1
+    await tester.tap(likeBtn);
+    await tester.pumpAndSettle();
+    expect(api.unlikeCalls, ['img_like_1']);
+    expect(find.text('10'), findsOneWidget);
+
+    // 3. 接口失败 -> 回滚状态并提示错误
+    api.shouldFailLike = true;
+    await tester.tap(likeBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('10'), findsOneWidget);
+    expect(find.textContaining('点赞操作失败'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 5));
+    auth.dispose();
+  });
+}
+
+class _FakeImageDetailApiClient extends IwaraApiClient {
+  _FakeImageDetailApiClient({required super.settings}) : super(dio: Dio());
+
+  final List<String> likeCalls = <String>[];
+  final List<String> unlikeCalls = <String>[];
+  bool shouldFailLike = false;
+
+  @override
+  Future<ImagePostItem> fetchImageDetail(
+    String imageId, {
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    return ImagePostItem(
+      id: imageId,
+      title: 'Sample Gallery',
+      numLikes: 10,
+      numViews: 120,
+      numImages: 3,
+      liked: false,
+    );
+  }
+
+  @override
+  Future<PageResult<ImagePostItem>> fetchRelatedImages(
+    String imageId, {
+    int page = 0,
+    int limit = 12,
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    return const PageResult<ImagePostItem>(
+      page: 0,
+      limit: 12,
+      count: 0,
+      results: <ImagePostItem>[],
+    );
+  }
+
+  @override
+  Future<PageResult<CommentItem>> fetchImageComments(
+    String imageId, {
+    String? parentId,
+    int page = 0,
+    int limit = 20,
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    return const PageResult<CommentItem>(
+      page: 0,
+      limit: 20,
+      count: 0,
+      results: <CommentItem>[],
+    );
+  }
+
+  @override
+  Future<void> likeImage(
+    String imageId, {
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    if (shouldFailLike) throw Exception('boom');
+    likeCalls.add(imageId);
+  }
+
+  @override
+  Future<void> unlikeImage(
+    String imageId, {
+    IwaraSite? site,
+    CancelToken? cancelToken,
+  }) async {
+    if (shouldFailLike) throw Exception('boom');
+    unlikeCalls.add(imageId);
+  }
 }

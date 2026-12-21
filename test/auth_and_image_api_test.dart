@@ -342,4 +342,133 @@ void main() {
       endsWith('/thumbnail/f/cover.jpg'),
     );
   });
+
+  test('image like and unlike send authenticated POST and DELETE requests', () async {
+    api.configureAuth(accessTokenProvider: () => 'token-img');
+    await api.likeImage('album id');
+    expect(adapter.requests.last.method, 'POST');
+    expect(adapter.requests.last.uri.path, '/image/album%20id/like');
+    expect(adapter.requests.last.headers['Authorization'], 'Bearer token-img');
+
+    await api.unlikeImage('album id');
+    expect(adapter.requests.last.method, 'DELETE');
+    expect(adapter.requests.last.uri.path, '/image/album%20id/like');
+    expect(adapter.requests.last.headers['Authorization'], 'Bearer token-img');
+  });
+
+  test('bidirectional following sync paginates beyond 180, pushes/pulls/removes, and retries failures', () async {
+    // 1. Pre-seed a local-only author before first login (should push to cloud)
+    await library.toggleFollow(
+      const IwaraUser(id: 'local_only', name: 'Local'),
+      IwaraSite.main,
+    );
+
+    final cloudFollowing = <String, Map<String, dynamic>>{
+      for (var i = 0; i < 200; i++)
+        'c$i': {
+          'user': {'id': 'c$i', 'name': 'Creator $i', 'username': 'creator_$i'},
+        },
+    };
+    var failFollowWrite = false;
+    var failUnfollowWrite = false;
+
+    handler = (r) {
+      final path = r.uri.path;
+      if (path == '/user/me/following') {
+        final page = int.parse(r.uri.queryParameters['page'] ?? '0');
+        final limit = int.parse(r.uri.queryParameters['limit'] ?? '36');
+        final all = cloudFollowing.values.toList();
+        final start = page * limit;
+        final slice = start < all.length
+            ? all.sublist(start, (start + limit).clamp(0, all.length))
+            : const <Map<String, dynamic>>[];
+        return reply({
+          'page': page,
+          'limit': limit,
+          'count': all.length,
+          'results': slice,
+        });
+      }
+      if (path.startsWith('/user/') && path.endsWith('/followers')) {
+        final id = path.split('/')[2];
+        if (r.method == 'POST') {
+          if (failFollowWrite) return reply({'message': 'errors.serverError'}, 500);
+          cloudFollowing[id] = {
+            'user': {'id': id, 'name': 'Pushed $id', 'username': id},
+          };
+          return reply({}, 200);
+        }
+        if (r.method == 'DELETE') {
+          if (failUnfollowWrite) return reply({'message': 'errors.serverError'}, 500);
+          cloudFollowing.remove(id);
+          return reply({}, 200);
+        }
+      }
+      return switch (path) {
+        '/user/login' => reply({'token': 'refresh'}),
+        '/user/token' => reply({'accessToken': 'access'}),
+        '/user' => reply({
+          'user': {'id': 'me', 'username': 'alice'},
+        }),
+        _ => reply({}),
+      };
+    };
+
+    expect(
+      await auth.loginWithPassword(email: 'alice', password: 'pw'),
+      isTrue,
+    );
+    // 200 cloud + 1 local_only pushed up => 201 total (not capped at 180!)
+    expect(library.followedAuthorsForSite(IwaraSite.main), hasLength(201));
+    expect(cloudFollowing.containsKey('local_only'), isTrue);
+    expect(auth.lastFollowingSyncResult?.pushedFollowCount, 1);
+    expect(auth.lastFollowingSyncResult?.pulledCount, 200);
+
+    // 2. Simulate website unfollowing c0, adding c_web, and renaming c1
+    cloudFollowing.remove('c0');
+    cloudFollowing['c_web'] = {
+      'user': {'id': 'c_web', 'name': 'Web New', 'username': 'web_new'},
+    };
+    cloudFollowing['c1'] = {
+      'user': {'id': 'c1', 'name': 'Renamed C1', 'username': 'creator_1_new'},
+    };
+    final secondTotal = await auth.syncCloudFollowing();
+    expect(secondTotal, 201);
+    expect(library.isFollowing('c0'), isFalse);
+    expect(library.isFollowing('c_web'), isTrue);
+    expect(
+      library.followedAuthors.firstWhere((e) => e.authorId == 'c1').name,
+      'Renamed C1',
+    );
+    expect(auth.lastFollowingSyncResult?.removedLocalCount, 1);
+    expect(auth.lastFollowingSyncResult?.pulledCount, 1);
+
+    // 3. Failed real-time follow/unfollow sets error and retries on next sync
+    failFollowWrite = true;
+    await library.toggleFollow(
+      const IwaraUser(id: 'retry_follow', name: 'Retry Follow'),
+      IwaraSite.main,
+    );
+    expect(library.lastFollowSyncError, isNotNull);
+    expect(cloudFollowing.containsKey('retry_follow'), isFalse);
+
+    failUnfollowWrite = true;
+    await library.toggleFollow(
+      const IwaraUser(id: 'c2', name: 'Creator 2'),
+      IwaraSite.main,
+    );
+    expect(library.lastFollowSyncError, isNotNull);
+    expect(cloudFollowing.containsKey('c2'), isTrue);
+
+    failFollowWrite = false;
+    failUnfollowWrite = false;
+    await auth.syncCloudFollowing();
+    expect(cloudFollowing.containsKey('retry_follow'), isTrue);
+    expect(cloudFollowing.containsKey('c2'), isFalse);
+    expect(library.isFollowing('retry_follow'), isTrue);
+    expect(library.isFollowing('c2'), isFalse);
+    expect(auth.lastFollowingSyncResult?.pushedFollowCount, 1);
+    expect(auth.lastFollowingSyncResult?.pushedUnfollowCount, 1);
+    expect(auth.lastError, isNull);
+  });
 }

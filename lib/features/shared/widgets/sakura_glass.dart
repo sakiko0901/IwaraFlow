@@ -347,67 +347,68 @@ class SakuraPage extends StatelessWidget {
     final safe = MediaQuery.paddingOf(context);
     final top = header.fold(safe.top, (total, row) => total + row.height);
     final insets = EdgeInsets.only(top: top, bottom: safe.bottom);
-    return SakuraAmbientBackground(
-      child: Material(
-        color: Colors.transparent,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            body(insets),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: SakuraGradientBlurBar.top(
-                fadeTail: 22,
-                child: SafeArea(
-                  bottom: false,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final row in header)
-                        SizedBox(height: row.height, child: row.child),
-                    ],
-                  ),
-                ),
+    final hasAncestorScaffold = Scaffold.maybeOf(context) != null;
+    final content = Stack(
+      fit: StackFit.expand,
+      children: [
+        body(insets),
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: SakuraGradientBlurBar.top(
+            fadeTail: 22,
+            child: SafeArea(
+              bottom: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final row in header)
+                    SizedBox(height: row.height, child: row.child),
+                ],
               ),
             ),
-            IgnorePointer(
-              ignoring: panel == null,
-              child: Padding(
-                padding: insets,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 220),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position: Tween<Offset>(
-                        begin: const Offset(0, -0.04),
-                        end: Offset.zero,
-                      ).animate(animation),
-                      child: child,
-                    ),
-                  ),
-                  child:
-                      panel ??
-                      const SizedBox.shrink(
-                        key: ValueKey<String>('sakura_panel_empty'),
-                      ),
-                ),
-              ),
-            ),
-            if (suggestions != null)
-              Positioned(
-                top: safe.top + header.first.height,
-                left: 0,
-                right: 0,
-                child: suggestions!,
-              ),
-          ],
+          ),
         ),
-      ),
+        IgnorePointer(
+          ignoring: panel == null,
+          child: Padding(
+            padding: insets,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, animation) => FadeTransition(
+                opacity: animation,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: const Offset(0, -0.04),
+                    end: Offset.zero,
+                  ).animate(animation),
+                  child: child,
+                ),
+              ),
+              child:
+                  panel ??
+                  const SizedBox.shrink(
+                    key: ValueKey<String>('sakura_panel_empty'),
+                  ),
+            ),
+          ),
+        ),
+        if (suggestions != null)
+          Positioned(
+            top: safe.top + header.first.height,
+            left: 0,
+            right: 0,
+            child: suggestions!,
+          ),
+      ],
+    );
+    return SakuraAmbientBackground(
+      child: hasAncestorScaffold
+          ? Material(color: Colors.transparent, child: content)
+          : Scaffold(backgroundColor: Colors.transparent, body: content),
     );
   }
 }

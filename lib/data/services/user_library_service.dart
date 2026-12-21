@@ -1,10 +1,11 @@
 import 'package:flutter/foundation.dart';
-import 'package:iwara_flow/core/network/iwara_api_client.dart';
-import 'package:iwara_flow/data/services/auth_service.dart';
 import 'package:iwara_flow/core/constants/iwara_constants.dart';
+import 'package:iwara_flow/core/network/exceptions.dart';
+import 'package:iwara_flow/core/network/iwara_api_client.dart';
 import 'package:iwara_flow/core/storage/app_database.dart';
 import 'package:iwara_flow/data/models/user_library_models.dart';
 import 'package:iwara_flow/data/models/video.dart';
+import 'package:iwara_flow/data/services/auth_service.dart';
 
 /// 本地个人片库服务：管理观看历史、收藏夹与关注的 UP 主。
 class UserLibraryService extends ChangeNotifier {
@@ -100,7 +101,13 @@ class UserLibraryService extends ChangeNotifier {
   IwaraApiClient? _api;
   AuthService? _auth;
   int _remoteFollowRevision = 0;
+  String? _lastFollowSyncError;
   int get remoteFollowRevision => _remoteFollowRevision;
+  String? get lastFollowSyncError => _lastFollowSyncError;
+
+  List<FollowedAuthorEntry> followedAuthorsForSite(IwaraSite site) =>
+      _follows.where((e) => e.site == site).toList(growable: false);
+
   void bindRemoteSync({IwaraApiClient? apiClient, AuthService? authService}) {
     _api = apiClient;
     _auth = authService;
@@ -125,7 +132,67 @@ class UserLibraryService extends ChangeNotifier {
     }
   }
 
+  /// 将双向同步结果应用到本地关注列表：移除云端已取关项、拉取新增项并刷新资料字段。
+  Future<void> applySyncedFollowing({
+    required List<IwaraUser> cloudAuthors,
+    required Set<String> removeAuthorIds,
+    required IwaraSite site,
+  }) async {
+    for (final id in removeAuthorIds) {
+      final before = _follows.length;
+      _follows.removeWhere((e) => e.authorId == id && e.site == site);
+      if (_follows.length != before) {
+        await _store.deleteFollowedAuthor(id);
+      }
+    }
+
+    for (final author in cloudAuthors) {
+      final id = author.id.trim();
+      if (id.isEmpty) continue;
+      final existingIdx = _follows.indexWhere((e) => e.authorId == id);
+      if (existingIdx != -1) {
+        final existing = _follows[existingIdx];
+        final incomingName = author.name.trim();
+        final incomingUsername = author.username.trim();
+        final incomingAvatarId = author.avatar?.id.trim() ?? '';
+        final incomingAvatarName = author.avatar?.name.trim() ?? '';
+        final updated = FollowedAuthorEntry(
+          authorId: existing.authorId,
+          name: incomingName.isNotEmpty ? incomingName : existing.name,
+          username: incomingUsername.isNotEmpty
+              ? incomingUsername
+              : existing.username,
+          avatarId: incomingAvatarId.isNotEmpty
+              ? incomingAvatarId
+              : existing.avatarId,
+          avatarName: incomingAvatarName.isNotEmpty
+              ? incomingAvatarName
+              : existing.avatarName,
+          site: site,
+          followedAt: existing.followedAt,
+        );
+        final changed = updated.name != existing.name ||
+            updated.username != existing.username ||
+            updated.avatarId != existing.avatarId ||
+            updated.avatarName != existing.avatarName ||
+            updated.site != existing.site;
+        if (changed) {
+          _follows[existingIdx] = updated;
+          await _store.upsertFollowedAuthor(updated);
+        }
+      } else {
+        final entry = FollowedAuthorEntry.fromUser(author, site);
+        _follows.add(entry);
+        await _store.upsertFollowedAuthor(entry);
+      }
+    }
+
+    _remoteFollowRevision++;
+    notifyListeners();
+  }
+
   Future<void> _syncFollow(String id, IwaraSite site, bool follow) async {
+    _lastFollowSyncError = null;
     if (_auth?.isLoggedIn != true || _api == null) return;
     try {
       if (follow) {
@@ -133,10 +200,24 @@ class UserLibraryService extends ChangeNotifier {
       } else {
         await _api!.unfollowUser(id, site: site);
       }
+      await _auth?.recordCloudFollowState(site, id, follow);
       _remoteFollowRevision++;
       notifyListeners();
+    } on CloudflareChallengeException {
+      _lastFollowSyncError = '云端关注同步失败（需人机验证），已暂存本地';
+      notifyListeners();
+    } on IwaraApiException catch (e) {
+      if ((follow && e.statusCode == 409) || (!follow && e.statusCode == 404)) {
+        await _auth?.recordCloudFollowState(site, id, follow);
+        _remoteFollowRevision++;
+        notifyListeners();
+        return;
+      }
+      _lastFollowSyncError = '云端关注同步失败，已暂存本地：${e.message}';
+      notifyListeners();
     } catch (_) {
-      /* Local follows remain available offline. */
+      _lastFollowSyncError = '云端关注同步失败，已暂存本地（下次同步自动重试）';
+      notifyListeners();
     }
   }
 

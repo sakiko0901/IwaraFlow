@@ -477,7 +477,13 @@ class _VideoDetailPageState extends State<VideoDetailPage>
               );
             },
             onFollowTap: () async {
-              await library?.toggleFollow(author, widget.site);
+              if (library == null) return;
+              final messenger = ScaffoldMessenger.of(context);
+              await library.toggleFollow(author, widget.site);
+              final err = library.lastFollowSyncError;
+              if (err != null && messenger.mounted) {
+                messenger.showSnackBar(SnackBar(content: Text(err)));
+              }
             },
             onFollowLongPress: () => showToggleBlockAuthorDialog(
               context,
@@ -693,7 +699,7 @@ class _VideoDetailPageState extends State<VideoDetailPage>
               child: _BiliActionButton(
                 icon: (_likedOverride ?? video.liked)
                     ? Icons.thumb_up_rounded
-                    : Icons.thumb_up_rounded,
+                    : Icons.thumb_up_outlined,
                 active: _likedOverride ?? video.liked,
                 label: (video.numLikes + _likeDelta) > 0
                     ? FormatUtils.formatCount(

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:iwara_flow/core/utils/format_utils.dart';
@@ -940,7 +941,22 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
   }
 
   void _onCoreChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {
+      if (_core.controller == null || _core.isLocked || _core.error != null) {
+        _sliderDragStartPos = null;
+        _sliderDragPos = null;
+      }
+    });
+  }
+
+  void _clearSliderDrag({bool restartTimer = true}) {
+    if (_sliderDragPos == null && _sliderDragStartPos == null) return;
+    setState(() {
+      _sliderDragStartPos = null;
+      _sliderDragPos = null;
+    });
+    if (restartTimer) _restartHideTimer();
   }
 
   void _restartHideTimer() {
@@ -1161,6 +1177,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                     unawaited(_core.syncDeviceLevels());
                   },
                   onSingleTap: () {
+                    if (_sliderDragPos != null) return;
                     setState(() => _showControls = !_showControls);
                     if (_showControls) _restartHideTimer();
                   },
@@ -1579,13 +1596,14 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                         setState(() => _sliderDragPos = pos);
                       },
                       onSliderDragEnd: (pos) {
-                        _core.seekTo(pos);
+                        unawaited(_core.seekTo(pos));
                         setState(() {
                           _sliderDragStartPos = null;
                           _sliderDragPos = null;
                         });
                         _restartHideTimer();
                       },
+                      onSliderDragCancel: _clearSliderDrag,
                     ),
                   ),
                 ),
@@ -1606,7 +1624,13 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                             onTap: () {
                               final nextLocked = !_core.isLocked;
                               _core.setLocked(nextLocked);
-                              setState(() => _showControls = true);
+                              setState(() {
+                                _showControls = true;
+                                if (nextLocked) {
+                                  _sliderDragStartPos = null;
+                                  _sliderDragPos = null;
+                                }
+                              });
                               _showTransientHint(
                                 nextLocked ? '已锁定屏幕手势' : '已解锁',
                                 icon: nextLocked
@@ -1909,6 +1933,282 @@ class _LevelBarPill extends StatelessWidget {
   }
 }
 
+class BilibiliVideoProgressBar extends StatefulWidget {
+  const BilibiliVideoProgressBar({
+    super.key,
+    required this.position,
+    required this.duration,
+    this.bufferedPosition = Duration.zero,
+    required this.isFullscreen,
+    required this.onSeekStart,
+    required this.onSeekUpdate,
+    required this.onSeekEnd,
+    this.onSeekCancel,
+  });
+
+  final Duration position;
+  final Duration duration;
+  final Duration bufferedPosition;
+  final bool isFullscreen;
+  final ValueChanged<Duration> onSeekStart;
+  final ValueChanged<Duration> onSeekUpdate;
+  final ValueChanged<Duration> onSeekEnd;
+  final VoidCallback? onSeekCancel;
+
+  static Duration positionForLocalDx({
+    required double dx,
+    required double width,
+    required Duration duration,
+    required bool isFullscreen,
+    required TextDirection textDirection,
+  }) {
+    final horizontalPadding = isFullscreen ? 12.0 : 10.0;
+    final trackWidth = width - horizontalPadding * 2;
+    if (trackWidth <= 0 || duration <= Duration.zero) {
+      return Duration.zero;
+    }
+    final rawFraction = ((dx - horizontalPadding) / trackWidth).clamp(0.0, 1.0);
+    final fraction = textDirection == TextDirection.rtl
+        ? 1.0 - rawFraction
+        : rawFraction;
+    return Duration(milliseconds: (duration.inMilliseconds * fraction).round());
+  }
+
+  @override
+  State<BilibiliVideoProgressBar> createState() =>
+      _BilibiliVideoProgressBarState();
+}
+
+class _BilibiliVideoProgressBarState extends State<BilibiliVideoProgressBar> {
+  int? _activePointerId;
+  Duration? _pendingTarget;
+
+  @override
+  void deactivate() {
+    _activePointerId = null;
+    _pendingTarget = null;
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
+    _activePointerId = null;
+    _pendingTarget = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textDirection = Directionality.of(context);
+    final activeColor = Theme.of(context).colorScheme.primary;
+    final displayPos = _pendingTarget ?? widget.position;
+    final durMs = widget.duration.inMilliseconds;
+    final valueFraction = durMs > 0
+        ? (displayPos.inMilliseconds / durMs).clamp(0.0, 1.0)
+        : 0.0;
+    final bufferedFraction = durMs > 0
+        ? (widget.bufferedPosition.inMilliseconds / durMs).clamp(0.0, 1.0)
+        : 0.0;
+    final height = widget.isFullscreen ? 28.0 : 24.0;
+    final horizontalPadding = widget.isFullscreen ? 12.0 : 10.0;
+    final trackHeight = widget.isFullscreen ? 3.0 : 2.5;
+    final thumbRadius =
+        (widget.isFullscreen ? 6.0 : 5.0) +
+        (_activePointerId != null ? 1.5 : 0.0);
+    final overlayRadius = widget.isFullscreen ? 12.0 : 10.0;
+
+    return Semantics(
+      slider: true,
+      value: '${(valueFraction * 100).round()}%',
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          return Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: (event) {
+              if (widget.duration <= Duration.zero ||
+                  _activePointerId != null ||
+                  (event.kind == PointerDeviceKind.mouse &&
+                      (event.buttons & kPrimaryButton) == 0)) {
+                return;
+              }
+              final target = BilibiliVideoProgressBar.positionForLocalDx(
+                dx: event.localPosition.dx,
+                width: width,
+                duration: widget.duration,
+                isFullscreen: widget.isFullscreen,
+                textDirection: textDirection,
+              );
+              setState(() {
+                _activePointerId = event.pointer;
+                _pendingTarget = target;
+              });
+              widget.onSeekStart(widget.position);
+              widget.onSeekUpdate(target);
+            },
+            onPointerMove: (event) {
+              if (event.pointer != _activePointerId) return;
+              final target = BilibiliVideoProgressBar.positionForLocalDx(
+                dx: event.localPosition.dx,
+                width: width,
+                duration: widget.duration,
+                isFullscreen: widget.isFullscreen,
+                textDirection: textDirection,
+              );
+              setState(() => _pendingTarget = target);
+              widget.onSeekUpdate(target);
+            },
+            onPointerUp: (event) {
+              if (event.pointer != _activePointerId) return;
+              final target = BilibiliVideoProgressBar.positionForLocalDx(
+                dx: event.localPosition.dx,
+                width: width,
+                duration: widget.duration,
+                isFullscreen: widget.isFullscreen,
+                textDirection: textDirection,
+              );
+              setState(() {
+                _activePointerId = null;
+                _pendingTarget = null;
+              });
+              widget.onSeekEnd(target);
+            },
+            onPointerCancel: (event) {
+              if (event.pointer != _activePointerId) return;
+              setState(() {
+                _activePointerId = null;
+                _pendingTarget = null;
+              });
+              widget.onSeekCancel?.call();
+            },
+            child: SizedBox(
+              width: double.infinity,
+              height: height,
+              child: CustomPaint(
+                painter: _VideoProgressBarPainter(
+                  progress: valueFraction,
+                  bufferedProgress: bufferedFraction,
+                  horizontalPadding: horizontalPadding,
+                  trackHeight: trackHeight,
+                  thumbRadius: thumbRadius,
+                  overlayRadius: overlayRadius,
+                  isDragging: _activePointerId != null,
+                  activeColor: activeColor,
+                  textDirection: textDirection,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _VideoProgressBarPainter extends CustomPainter {
+  const _VideoProgressBarPainter({
+    required this.progress,
+    required this.bufferedProgress,
+    required this.horizontalPadding,
+    required this.trackHeight,
+    required this.thumbRadius,
+    required this.overlayRadius,
+    required this.isDragging,
+    required this.activeColor,
+    required this.textDirection,
+  });
+
+  final double progress;
+  final double bufferedProgress;
+  final double horizontalPadding;
+  final double trackHeight;
+  final double thumbRadius;
+  final double overlayRadius;
+  final bool isDragging;
+  final Color activeColor;
+  final TextDirection textDirection;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final trackLeft = horizontalPadding;
+    final trackRight = math.max(trackLeft, size.width - horizontalPadding);
+    final trackWidth = trackRight - trackLeft;
+    if (trackWidth <= 0) return;
+
+    final centerY = size.height / 2;
+    final trackTop = centerY - trackHeight / 2;
+    final trackRadius = Radius.circular(trackHeight / 2);
+
+    final trackPaint = Paint()..color = Colors.white24;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(trackLeft, trackTop, trackWidth, trackHeight),
+        trackRadius,
+      ),
+      trackPaint,
+    );
+
+    final isRtl = textDirection == TextDirection.rtl;
+    if (bufferedProgress > 0) {
+      final bufferedPaint = Paint()..color = Colors.white38;
+      final bufferedLen = trackWidth * bufferedProgress;
+      final bufferedRect = isRtl
+          ? Rect.fromLTWH(
+              trackRight - bufferedLen,
+              trackTop,
+              bufferedLen,
+              trackHeight,
+            )
+          : Rect.fromLTWH(trackLeft, trackTop, bufferedLen, trackHeight);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(bufferedRect, trackRadius),
+        bufferedPaint,
+      );
+    }
+
+    final activeLen = trackWidth * progress;
+    final activePaint = Paint()..color = activeColor;
+    final activeRect = isRtl
+        ? Rect.fromLTWH(
+            trackRight - activeLen,
+            trackTop,
+            activeLen,
+            trackHeight,
+          )
+        : Rect.fromLTWH(trackLeft, trackTop, activeLen, trackHeight);
+    if (activeLen > 0) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(activeRect, trackRadius),
+        activePaint,
+      );
+    }
+
+    final thumbX = isRtl ? trackRight - activeLen : trackLeft + activeLen;
+    final thumbCenter = Offset(thumbX, centerY);
+    if (isDragging) {
+      canvas.drawCircle(
+        thumbCenter,
+        overlayRadius,
+        Paint()..color = activeColor.withValues(alpha: 0.22),
+      );
+    }
+    canvas.drawCircle(thumbCenter, thumbRadius, activePaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _VideoProgressBarPainter oldDelegate) {
+    return oldDelegate.progress != progress ||
+        oldDelegate.bufferedProgress != bufferedProgress ||
+        oldDelegate.horizontalPadding != horizontalPadding ||
+        oldDelegate.trackHeight != trackHeight ||
+        oldDelegate.thumbRadius != thumbRadius ||
+        oldDelegate.overlayRadius != overlayRadius ||
+        oldDelegate.isDragging != isDragging ||
+        oldDelegate.activeColor != activeColor ||
+        oldDelegate.textDirection != textDirection;
+  }
+}
+
 class BilibiliPlayerHud extends StatelessWidget {
   const BilibiliPlayerHud({
     super.key,
@@ -1927,6 +2227,7 @@ class BilibiliPlayerHud extends StatelessWidget {
     required this.onSliderDragStart,
     required this.onSliderDragChanged,
     required this.onSliderDragEnd,
+    this.onSliderDragCancel,
   });
 
   final ValueListenable<VideoPlayerValue> valueListenable;
@@ -1944,6 +2245,7 @@ class BilibiliPlayerHud extends StatelessWidget {
   final ValueChanged<Duration> onSliderDragStart;
   final ValueChanged<Duration> onSliderDragChanged;
   final ValueChanged<Duration> onSliderDragEnd;
+  final VoidCallback? onSliderDragCancel;
 
   Widget _wrapSafeArea(Widget child, {required bool top, required bool bottom}) {
     if (!isFullscreen) return child;
@@ -1957,11 +2259,12 @@ class BilibiliPlayerHud extends StatelessWidget {
       builder: (context, value, _) {
         final duration = value.duration;
         final position = sliderDragPos ?? value.position;
-        final maxMs = duration.inMilliseconds > 0
-            ? duration.inMilliseconds.toDouble()
-            : 1.0;
-        final currentMs =
-            position.inMilliseconds.clamp(0, maxMs.round()).toDouble();
+        var bufferedEnd = Duration.zero;
+        for (final range in value.buffered) {
+          if (range.end > bufferedEnd) {
+            bufferedEnd = range.end;
+          }
+        }
 
         final topBar = Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -1991,32 +2294,16 @@ class BilibiliPlayerHud extends StatelessWidget {
           ),
         );
 
-        final sliderWidget = SizedBox(
-          height: isFullscreen ? 26 : 20,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: isFullscreen ? 3 : 2.5,
-              thumbShape: RoundSliderThumbShape(
-                enabledThumbRadius: isFullscreen ? 6 : 5,
-              ),
-              overlayShape: RoundSliderOverlayShape(
-                overlayRadius: isFullscreen ? 12 : 10,
-              ),
-            ),
-            child: Slider(
-              value: currentMs,
-              max: maxMs,
-              onChangeStart: (ms) {
-                onSliderDragStart(Duration(milliseconds: ms.round()));
-              },
-              onChanged: (ms) {
-                onSliderDragChanged(Duration(milliseconds: ms.round()));
-              },
-              onChangeEnd: (ms) {
-                onSliderDragEnd(Duration(milliseconds: ms.round()));
-              },
-            ),
-          ),
+        final sliderWidget = BilibiliVideoProgressBar(
+          key: const ValueKey<String>('player_progress_bar'),
+          position: position,
+          duration: duration,
+          bufferedPosition: bufferedEnd,
+          isFullscreen: isFullscreen,
+          onSeekStart: onSliderDragStart,
+          onSeekUpdate: onSliderDragChanged,
+          onSeekEnd: onSliderDragEnd,
+          onSeekCancel: onSliderDragCancel,
         );
 
         final buttonStyle = isFullscreen

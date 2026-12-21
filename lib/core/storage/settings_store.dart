@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:iwara_flow/core/constants/iwara_constants.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -85,6 +87,50 @@ class SettingsStore extends ChangeNotifier {
     await _prefs.setInt(_seenKey, value);
   }
 
+  String _syncedFollowingKey(IwaraSite site) =>
+      'auth_synced_following_${site.name}';
+
+  Set<String> syncedFollowingIds(IwaraSite site, String userId) {
+    final normalizedUserId = userId.trim();
+    if (normalizedUserId.isEmpty) return <String>{};
+    final raw = _prefs.getString(_syncedFollowingKey(site));
+    if (raw == null || raw.isEmpty) return <String>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return <String>{};
+      if (decoded['userId']?.toString() != normalizedUserId) {
+        return <String>{};
+      }
+      final ids = decoded['ids'];
+      if (ids is! List) return <String>{};
+      return ids
+          .map((e) => e.toString().trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  Future<void> setSyncedFollowingIds(
+    IwaraSite site,
+    String userId,
+    Iterable<String> ids,
+  ) async {
+    final normalizedUserId = userId.trim();
+    if (normalizedUserId.isEmpty) return;
+    final sorted = ids
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    await _prefs.setString(
+      _syncedFollowingKey(site),
+      jsonEncode(<String, dynamic>{'userId': normalizedUserId, 'ids': sorted}),
+    );
+  }
+
   Future<void> clearAuthData() async {
     await Future.wait([
       for (final key in [
@@ -93,6 +139,7 @@ class SettingsStore extends ChangeNotifier {
         'auth_user_json',
         'auth_profile_json',
         for (final site in IwaraSite.values) 'following_seen_${site.name}',
+        for (final site in IwaraSite.values) _syncedFollowingKey(site),
       ])
         _prefs.remove(key),
     ]);

@@ -13,6 +13,7 @@ import 'package:iwara_flow/data/models/timeline_filter.dart';
 import 'package:iwara_flow/data/models/user_library_models.dart';
 import 'package:iwara_flow/data/models/user_profile.dart';
 import 'package:iwara_flow/data/models/video.dart';
+import 'package:iwara_flow/data/services/auth_service.dart';
 import 'package:iwara_flow/data/services/blocklist_service.dart';
 import 'package:iwara_flow/data/services/user_library_service.dart';
 import 'package:iwara_flow/features/images/image_detail_page.dart';
@@ -113,17 +114,18 @@ Future<void> showToggleBlockAuthorDialog(
   );
   if (action == null) return;
   await blocklist.addRule(BlockRuleType.author, ruleValue);
+  String? syncError;
   if (action == 'block_and_unfollow' && library != null) {
     await library.toggleFollow(author, site);
+    syncError = library.lastFollowSyncError;
   }
   if (messenger.mounted) {
+    final baseMessage = action == 'block_and_unfollow'
+        ? '已屏蔽并取消关注：$displayName'
+        : '已屏蔽作者：$displayName';
     messenger.showSnackBar(
       SnackBar(
-        content: Text(
-          action == 'block_and_unfollow'
-              ? '已屏蔽并取消关注：$displayName'
-              : '已屏蔽作者：$displayName',
-        ),
+        content: Text(syncError == null ? baseMessage : '$baseMessage（$syncError）'),
       ),
     );
   }
@@ -737,139 +739,202 @@ class FollowedAuthorsPage extends StatelessWidget {
     }
   }
 
+  AuthService? _tryWatchAuth(BuildContext context) {
+    try {
+      return context.watch<AuthService?>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _syncNow(BuildContext context, AuthService auth) async {
+    final messenger = ScaffoldMessenger.of(context);
+    await auth.syncCloudFollowing();
+    if (!messenger.mounted) return;
+    messenger.showSnackBar(
+      SnackBar(content: Text(auth.lastError ?? auth.formatFollowingSyncSummary())),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final library = context.watch<UserLibraryService>();
+    final auth = _tryWatchAuth(context);
     final apiClient = _tryReadApiClient(context);
     final headers = apiClient?.cachedMediaHeaders() ?? const <String, String>{};
     final items = library.followedAuthors;
     final theme = Theme.of(context);
+    final loggedIn = auth?.isLoggedIn == true;
 
     return SakuraPage(
-      header: const <({double height, Widget child})>[
-        (height: 52, child: _LibraryHeaderRow(title: '关注的 UP')),
+      header: <({double height, Widget child})>[
+        (
+          height: 52,
+          child: _LibraryHeaderRow(
+            title: '关注的 UP',
+            trailing: !loggedIn
+                ? null
+                : IconButton(
+                    key: const ValueKey<String>('followed_authors_sync_button'),
+                    tooltip: '双向同步云端关注',
+                    onPressed: auth!.isSyncingFollowing
+                        ? null
+                        : () => _syncNow(context, auth),
+                    icon: auth.isSyncingFollowing
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.sync_rounded),
+                  ),
+          ),
+        ),
       ],
       body: (insets) {
-        if (items.isEmpty) {
-          return Padding(
-            padding: insets,
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
+        final Widget content = items.isEmpty
+            ? ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: insets,
                 children: <Widget>[
-                  Icon(
-                    Icons.people_outline_rounded,
-                    size: 46,
-                    color: theme.colorScheme.onSurfaceVariant.withValues(
-                      alpha: 0.45,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    '暂无关注的 UP 主',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                  SizedBox(
+                    height: 360,
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.people_outline_rounded,
+                            size: 46,
+                            color: theme.colorScheme.onSurfaceVariant
+                                .withValues(alpha: 0.45),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '暂无关注的 UP 主',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
-              ),
-            ),
-          );
-        }
-
-        return ListView.separated(
-          padding: insets + const EdgeInsets.fromLTRB(12, 10, 12, 20),
-          itemCount: items.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 8),
-          itemBuilder: (context, index) {
-            final entry = items[index];
-            final user = entry.toIwaraUser();
-            final avatarUrl = user.avatarUrl;
-            return SakuraGlassCard(
-              borderRadius: 14,
-              child: ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 4,
-                ),
-                leading: avatarUrl.isNotEmpty
-                    ? ClipOval(
-                        child: CachedNetworkImage(
-                          imageUrl: avatarUrl,
-                          httpHeaders: headers,
-                          width: 42,
-                          height: 42,
-                          fit: BoxFit.cover,
-                          errorWidget: (_, _, _) => const CircleAvatar(
-                            radius: 21,
-                            child: Icon(Icons.person),
+              )
+            : ListView.separated(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: insets + const EdgeInsets.fromLTRB(12, 10, 12, 20),
+                itemCount: items.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 8),
+                itemBuilder: (context, index) {
+                  final entry = items[index];
+                  final user = entry.toIwaraUser();
+                  final avatarUrl = user.avatarUrl;
+                  return SakuraGlassCard(
+                    borderRadius: 14,
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      leading: avatarUrl.isNotEmpty
+                          ? ClipOval(
+                              child: CachedNetworkImage(
+                                imageUrl: avatarUrl,
+                                httpHeaders: headers,
+                                width: 42,
+                                height: 42,
+                                fit: BoxFit.cover,
+                                errorWidget: (_, _, _) => const CircleAvatar(
+                                  radius: 21,
+                                  child: Icon(Icons.person),
+                                ),
+                              ),
+                            )
+                          : const CircleAvatar(
+                              radius: 21,
+                              child: Icon(Icons.person),
+                            ),
+                      title: Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              entry.displayName.isNotEmpty
+                                  ? entry.displayName
+                                  : entry.authorId,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
                           ),
-                        ),
-                      )
-                    : const CircleAvatar(radius: 21, child: Icon(Icons.person)),
-                title: Row(
-                  children: <Widget>[
-                    Flexible(
-                      child: Text(
-                        entry.displayName.isNotEmpty
-                            ? entry.displayName
-                            : entry.authorId,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primary.withValues(
+                                alpha: 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              entry.site == IwaraSite.ai ? 'AI' : '主站',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 1.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primary.withValues(
-                          alpha: 0.12,
-                        ),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        entry.site == IwaraSite.ai ? 'AI' : '主站',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: theme.colorScheme.primary,
+                      subtitle: Text(
+                        entry.username.isNotEmpty
+                            ? '@${entry.username}'
+                            : '关注于 ${FormatUtils.formatRelativeDate(entry.followedAt)}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                subtitle: Text(
-                  entry.username.isNotEmpty
-                      ? '@${entry.username}'
-                      : '关注于 ${FormatUtils.formatRelativeDate(entry.followedAt)}',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                trailing: TextButton(
-                  onPressed: () => library.toggleFollow(user, entry.site),
-                  child: const Text('已关注'),
-                ),
-                onTap: () {
-                  Navigator.of(context).push(
-                    SakuraPageRoute<void>(
-                      builder: (_) => AuthorVideosPage(
-                        author: user,
-                        site: entry.site,
-                        onTagSelected: onTagSelected,
+                      trailing: TextButton(
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          await library.toggleFollow(user, entry.site);
+                          final err = library.lastFollowSyncError;
+                          if (err != null && messenger.mounted) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text(err)),
+                            );
+                          }
+                        },
+                        child: const Text('已关注'),
                       ),
+                      onTap: () {
+                        Navigator.of(context).push(
+                          SakuraPageRoute<void>(
+                            builder: (_) => AuthorVideosPage(
+                              author: user,
+                              site: entry.site,
+                              onTagSelected: onTagSelected,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   );
                 },
-              ),
-            );
-          },
+              );
+
+        if (!loggedIn) return content;
+        return RefreshIndicator(
+          edgeOffset: insets.top,
+          onRefresh: () => _syncNow(context, auth!),
+          child: content,
         );
       },
     );
@@ -1247,8 +1312,16 @@ class _AuthorVideosPageState extends State<AuthorVideosPage> {
                               ? theme.colorScheme.onSurfaceVariant
                               : theme.colorScheme.onPrimary,
                         ),
-                        onPressed: () =>
-                            library.toggleFollow(displayUser, widget.site),
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          await library.toggleFollow(displayUser, widget.site);
+                          final err = library.lastFollowSyncError;
+                          if (err != null && messenger.mounted) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text(err)),
+                            );
+                          }
+                        },
                         onLongPress: blocklist == null
                             ? null
                             : () => showToggleBlockAuthorDialog(

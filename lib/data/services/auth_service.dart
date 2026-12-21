@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:iwara_flow/core/constants/iwara_constants.dart';
 import 'package:iwara_flow/core/network/exceptions.dart';
 import 'package:iwara_flow/core/network/iwara_api_client.dart';
 import 'package:iwara_flow/core/storage/settings_store.dart';
@@ -7,6 +8,25 @@ import 'package:iwara_flow/data/models/auth_session.dart';
 import 'package:iwara_flow/data/models/user_profile.dart';
 import 'package:iwara_flow/data/models/video.dart';
 import 'package:iwara_flow/data/services/user_library_service.dart';
+
+/// 单次云端关注双向同步统计结果。
+class FollowingSyncResult {
+  const FollowingSyncResult({
+    required this.totalCount,
+    this.pulledCount = 0,
+    this.pushedFollowCount = 0,
+    this.pushedUnfollowCount = 0,
+    this.removedLocalCount = 0,
+    this.failedPushCount = 0,
+  });
+
+  final int totalCount;
+  final int pulledCount;
+  final int pushedFollowCount;
+  final int pushedUnfollowCount;
+  final int removedLocalCount;
+  final int failedPushCount;
+}
 
 class AuthService extends ChangeNotifier {
   AuthService({
@@ -35,6 +55,41 @@ class AuthService extends ChangeNotifier {
   bool get isSyncingFollowing => _syncing;
   String? _error;
   String? get lastError => _error;
+  FollowingSyncResult? _lastFollowingSyncResult;
+  FollowingSyncResult? get lastFollowingSyncResult => _lastFollowingSyncResult;
+
+  String formatFollowingSyncSummary() {
+    final r = _lastFollowingSyncResult;
+    if (r == null) return '已同步关注列表';
+    final details = <String>[
+      if (r.pulledCount > 0) '新增 ${r.pulledCount}',
+      if (r.pushedFollowCount + r.pushedUnfollowCount > 0)
+        '上传 ${r.pushedFollowCount + r.pushedUnfollowCount}',
+      if (r.removedLocalCount > 0) '移除 ${r.removedLocalCount}',
+      if (r.failedPushCount > 0) '待重试 ${r.failedPushCount}',
+    ];
+    if (details.isEmpty) {
+      return '已同步 ${r.totalCount} 位创作者';
+    }
+    return '已同步 ${r.totalCount} 位创作者（${details.join(' · ')}）';
+  }
+
+  Future<void> recordCloudFollowState(
+    IwaraSite site,
+    String authorId,
+    bool followed,
+  ) async {
+    final userId = _user?.id.trim() ?? '';
+    final targetId = authorId.trim();
+    if (userId.isEmpty || targetId.isEmpty) return;
+    final current = _settings.syncedFollowingIds(site, userId);
+    if (followed) {
+      current.add(targetId);
+    } else {
+      current.remove(targetId);
+    }
+    await _settings.setSyncedFollowingIds(site, userId, current);
+  }
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -209,30 +264,134 @@ class AuthService extends ChangeNotifier {
     return false;
   }
 
-  Future<int> syncCloudFollowing() async {
+  Future<int> syncCloudFollowing({IwaraSite? site}) async {
     final user = _user;
     if (user == null || _syncing || _library == null) return 0;
     final generation = _generation;
-    final site = _settings.site;
+    final targetSite = site ?? _settings.site;
     _syncing = true;
     _error = null;
     _notify();
-    final authors = <String, IwaraUser>{};
+    final cloudById = <String, IwaraUser>{};
     try {
-      for (var page = 0; page < 5; page++) {
+      const pageLimit = 36;
+      const maxPages = 200;
+      for (var page = 0; page < maxPages; page++) {
         final result = await _api.fetchFollowing(
           user.id,
           page: page,
-          site: site,
+          limit: pageLimit,
+          site: targetSite,
         );
         if (generation != _generation) return 0;
+        var addedThisPage = 0;
         for (final author in result.results) {
-          authors[author.id] = author;
+          final id = author.id.trim();
+          if (id.isEmpty) continue;
+          if (!cloudById.containsKey(id)) {
+            addedThisPage++;
+          }
+          cloudById[id] = author;
         }
-        if (!result.hasMore || result.results.isEmpty) break;
+        if (!result.hasMore || result.results.isEmpty || addedThisPage == 0) {
+          break;
+        }
       }
-      await _library.mergeFollowedAuthors(authors.values.toList(), site);
-      return authors.length;
+
+      if (generation != _generation) return 0;
+
+      final localIds = _library
+          .followedAuthorsForSite(targetSite)
+          .map((e) => e.authorId.trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      final baselineIds = _settings.syncedFollowingIds(targetSite, user.id);
+      final cloudIds = cloudById.keys.toSet();
+
+      final toPushFollow = localIds
+          .difference(baselineIds)
+          .difference(cloudIds);
+      final toPushUnfollow = baselineIds
+          .difference(localIds)
+          .intersection(cloudIds);
+      final toRemoveLocal = baselineIds
+          .intersection(localIds)
+          .difference(cloudIds);
+
+      final pushedFollowOk = <String>{};
+      final pushedUnfollowOk = <String>{};
+      var failedPushCount = 0;
+
+      for (final id in toPushFollow) {
+        if (generation != _generation) return 0;
+        try {
+          await _api.followUser(id, site: targetSite);
+          pushedFollowOk.add(id);
+        } on CloudflareChallengeException {
+          rethrow;
+        } on IwaraApiException catch (e) {
+          if (e.statusCode == 409) {
+            pushedFollowOk.add(id);
+          } else {
+            failedPushCount++;
+          }
+        } catch (_) {
+          failedPushCount++;
+        }
+      }
+
+      for (final id in toPushUnfollow) {
+        if (generation != _generation) return 0;
+        try {
+          await _api.unfollowUser(id, site: targetSite);
+          pushedUnfollowOk.add(id);
+        } on CloudflareChallengeException {
+          rethrow;
+        } on IwaraApiException catch (e) {
+          if (e.statusCode == 404) {
+            pushedUnfollowOk.add(id);
+          } else {
+            failedPushCount++;
+          }
+        } catch (_) {
+          failedPushCount++;
+        }
+      }
+
+      if (generation != _generation) return 0;
+
+      final effectiveCloudAuthors = <IwaraUser>[
+        for (final entry in cloudById.entries)
+          if (!toPushUnfollow.contains(entry.key)) entry.value,
+      ];
+
+      await _library.applySyncedFollowing(
+        cloudAuthors: effectiveCloudAuthors,
+        removeAuthorIds: toRemoveLocal,
+        site: targetSite,
+      );
+
+      final nextBaseline = <String>{...cloudIds, ...pushedFollowOk}
+        ..removeAll(pushedUnfollowOk);
+      await _settings.setSyncedFollowingIds(targetSite, user.id, nextBaseline);
+
+      final pulledCount = cloudIds
+          .difference(localIds)
+          .difference(toPushUnfollow)
+          .length;
+      final totalCount = _library.followedAuthorsForSite(targetSite).length;
+      _lastFollowingSyncResult = FollowingSyncResult(
+        totalCount: totalCount,
+        pulledCount: pulledCount,
+        pushedFollowCount: pushedFollowOk.length,
+        pushedUnfollowCount: pushedUnfollowOk.length,
+        removedLocalCount: toRemoveLocal.length,
+        failedPushCount: failedPushCount,
+      );
+      if (failedPushCount > 0) {
+        _error = '部分关注变更同步失败（待重试 $failedPushCount 项）';
+      }
+      return totalCount;
     } on CloudflareChallengeException catch (e) {
       _error = e.message;
     } on IwaraApiException catch (e) {
@@ -331,6 +490,7 @@ class AuthService extends ChangeNotifier {
     _user = null;
     _profile = null;
     _error = null;
+    _lastFollowingSyncResult = null;
     await _settings.clearAuthData();
     _notify();
   }

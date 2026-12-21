@@ -1884,6 +1884,244 @@ void main() {
       },
     );
 
+    testWidgets(
+      'BilibiliVideoProgressBar commits taps, vertical drift, drags, and recovers cleanly from cancel',
+      (WidgetTester tester) async {
+        const totalDuration = Duration(seconds: 166);
+        final playerValue = ValueNotifier<VideoPlayerValue>(
+          VideoPlayerValue(
+            duration: totalDuration,
+            position: const Duration(seconds: 55),
+            isInitialized: true,
+            isPlaying: true,
+          ),
+        );
+        addTearDown(playerValue.dispose);
+
+        Duration? sliderDragPos;
+        var singleTapCount = 0;
+        var startCount = 0;
+        var updateCount = 0;
+        var endCount = 0;
+        var cancelCount = 0;
+        Duration? lastEndPos;
+        StateSetter? outerSetState;
+
+        void resetCounters() {
+          startCount = 0;
+          updateCount = 0;
+          endCount = 0;
+          cancelCount = 0;
+          lastEndPos = null;
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 400,
+                  height: 225,
+                  child: StatefulBuilder(
+                    builder: (context, setState) {
+                      outerSetState = setState;
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          Positioned.fill(
+                            child: BilibiliPlayerGestureSurface(
+                              isFullscreen: false,
+                              isLocked: false,
+                              viewportSize: const Size(400, 225),
+                              onSingleTap: () => singleTapCount++,
+                              onDoubleTap: () {},
+                              onLongPressStart: () => false,
+                              onLongPressMove: (_) {},
+                              onLongPressEnd: () {},
+                              onSeekStart: () => false,
+                              onSeekUpdate: (_, _, _) {},
+                              onSeekEnd: () {},
+                              onSeekCancel: () {},
+                              onBrightnessStart: () {},
+                              onBrightnessUpdate: (_) {},
+                              onVolumeStart: () {},
+                              onVolumeUpdate: (_) {},
+                              onVerticalDragEnd: () {},
+                              onPinchStart: () {},
+                              onPinchUpdate: (_, _) {},
+                              onPinchEnd: () {},
+                            ),
+                          ),
+                          if (sliderDragPos != null)
+                            const IgnorePointer(
+                              child: Center(
+                                child: Text(
+                                  'SEEK_PREVIEW_ACTIVE',
+                                  key: ValueKey<String>('seek_preview_marker'),
+                                ),
+                              ),
+                            ),
+                          BilibiliPlayerHud(
+                            valueListenable: playerValue,
+                            title: 'Demo',
+                            speed: 1.0,
+                            qualityLabel: 'Source',
+                            showQualityButton: true,
+                            isFullscreen: false,
+                            sliderDragPos: sliderDragPos,
+                            onBack: () {},
+                            onTogglePlay: () {},
+                            onToggleFullscreen: () {},
+                            onOpenQuality: () {},
+                            onOpenSpeed: () {},
+                            onSliderDragStart: (_) {
+                              startCount++;
+                            },
+                            onSliderDragChanged: (pos) {
+                              updateCount++;
+                              setState(() => sliderDragPos = pos);
+                            },
+                            onSliderDragEnd: (pos) {
+                              endCount++;
+                              lastEndPos = pos;
+                              playerValue.value = playerValue.value.copyWith(
+                                position: pos,
+                              );
+                              setState(() => sliderDragPos = null);
+                            },
+                            onSliderDragCancel: () {
+                              cancelCount++;
+                              setState(() => sliderDragPos = null);
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final barFinder = find.byKey(
+          const ValueKey<String>('player_progress_bar'),
+        );
+        final barRect = tester.getRect(barFinder);
+        final trackLeft = barRect.left + 10.0;
+        final trackWidth = barRect.width - 20.0;
+
+        // 1. 直接单击进度条约 25% 位置：立即跳转、不卡预览弹窗、不透传触发画面单击
+        await tester.tapAt(
+          Offset(trackLeft + trackWidth * 0.25, barRect.center.dy),
+        );
+        await tester.pump(const Duration(milliseconds: 260));
+        expect(startCount, 1);
+        expect(updateCount, 1);
+        expect(endCount, 1);
+        expect(cancelCount, 0);
+        expect(lastEndPos!.inSeconds, inInclusiveRange(41, 43));
+        expect(sliderDragPos, isNull);
+        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+        expect(singleTapCount, 0);
+
+        // 2. 零间隔快速点击（down 与 up 之间无 pump）：同步提交 seek 并清除预览
+        resetCounters();
+        final fastTap = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.6, barRect.center.dy),
+        );
+        await fastTap.up();
+        expect(startCount, 1);
+        expect(updateCount, 1);
+        expect(endCount, 1);
+        expect(lastEndPos!.inSeconds, inInclusiveRange(98, 101));
+        expect(sliderDragPos, isNull);
+
+        // 3. 点击后手指轻微竖向偏移再抬起：依然提交 seek、不卡预览弹窗
+        resetCounters();
+        final driftTap = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.5, barRect.center.dy),
+        );
+        await driftTap.moveBy(const Offset(2, 42));
+        await driftTap.up();
+        await tester.pump();
+        expect(startCount, 1);
+        expect(endCount, 1);
+        expect(cancelCount, 0);
+        expect(lastEndPos!.inSeconds, inInclusiveRange(82, 85));
+        expect(sliderDragPos, isNull);
+        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+
+        // 4. 横向拖动进度条：拖动期间显示预览且不提前 seek，松手仅提交一次
+        resetCounters();
+        final drag = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.25, barRect.center.dy),
+        );
+        await tester.pump();
+        expect(sliderDragPos, isNotNull);
+        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsOneWidget);
+        expect(endCount, 0);
+        await drag.moveBy(const Offset(80, 0));
+        await tester.pump();
+        expect(endCount, 0);
+        expect(updateCount, greaterThan(1));
+        await drag.up();
+        await tester.pump();
+        expect(endCount, 1);
+        expect(lastEndPos!.inSeconds, greaterThan(60));
+        expect(sliderDragPos, isNull);
+        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+
+        // 5. PointerCancelEvent：触发 cancel 并清理预览，且后续点击立即可用
+        resetCounters();
+        final canceled = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.75, barRect.center.dy),
+        );
+        await tester.pump();
+        expect(sliderDragPos, isNotNull);
+        await canceled.cancel();
+        await tester.pump();
+        expect(cancelCount, 1);
+        expect(endCount, 0);
+        expect(sliderDragPos, isNull);
+        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+
+        resetCounters();
+        await tester.tapAt(
+          Offset(trackLeft + trackWidth * 0.3, barRect.center.dy),
+        );
+        await tester.pump();
+        expect(startCount, 1);
+        expect(endCount, 1);
+        expect(lastEndPos!.inSeconds, inInclusiveRange(49, 51));
+        expect(sliderDragPos, isNull);
+
+        // 6. 拖动时第二指按下会被忽略，第一指抬起仍正常提交 seek
+        resetCounters();
+        final p1 = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.4, barRect.center.dy),
+          pointer: 21,
+        );
+        await tester.pump();
+        final p2 = await tester.startGesture(
+          Offset(trackLeft + trackWidth * 0.9, barRect.center.dy),
+          pointer: 22,
+        );
+        await p2.moveBy(const Offset(-40, 0));
+        await p2.up();
+        await tester.pump();
+        expect(endCount, 0);
+        expect(sliderDragPos!.inSeconds, inInclusiveRange(65, 68));
+        await p1.up();
+        await tester.pump();
+        expect(endCount, 1);
+        expect(lastEndPos!.inSeconds, inInclusiveRange(65, 68));
+        expect(sliderDragPos, isNull);
+        expect(outerSetState, isNotNull);
+      },
+    );
+
     test('TimelineFilter.exactRange emits second-precision query block', () {
       final end = DateTime.utc(2026, 12, 17, 9, 0, 0);
       final start = end.subtract(const Duration(hours: 24));

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:iwara_flow/data/services/app_update_service.dart';
 import 'package:flutter/material.dart';
 import 'package:iwara_flow/data/services/auth_service.dart';
@@ -41,6 +43,9 @@ Future<void> main() async {
   );
   userLibrary.bindRemoteSync(apiClient: apiClient, authService: authService);
   await authService.init();
+  if (authService.isLoggedIn) {
+    unawaited(authService.syncCloudFollowing());
+  }
   runApp(
     IwaraFlowApp(
       updateService: AppUpdateService(settings: settingsStore),
