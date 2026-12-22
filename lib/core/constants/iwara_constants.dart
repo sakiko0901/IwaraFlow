@@ -140,8 +140,8 @@ enum DiscoverFeedTab {
 }
 
 class IwaraConstants {
-  static const String appVersion = '1.0.3';
-  static const int appBuildNumber = 4;
+  static const String appVersion = '1.0.5';
+  static const int appBuildNumber = 6;
   static const String githubOwner = 'sakiko0901';
   static const String githubRepo = 'IwaraFlow';
   static const String githubRepoUrl =
