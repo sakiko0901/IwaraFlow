@@ -200,9 +200,11 @@ class _VideoDetailPageState extends State<VideoDetailPage>
       builder: (ctx) => SakuraGlassSurface(
         borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
         child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+          child: ListView(
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
             children: <Widget>[
+              const SakuraSheetHandle(),
               const ListTile(
                 title: Text(
                   '选择下载清晰度',

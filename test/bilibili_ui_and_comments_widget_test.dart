@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -10,6 +11,11 @@ import 'package:iwara_flow/core/network/iwara_api_client.dart';
 import 'package:iwara_flow/core/storage/app_database.dart';
 import 'package:iwara_flow/core/storage/settings_store.dart';
 import 'package:iwara_flow/core/theme/app_theme.dart';
+import 'package:iwara_flow/data/models/app_release.dart';
+import 'package:iwara_flow/data/models/video_source.dart';
+import 'package:iwara_flow/data/services/app_update_service.dart';
+import 'package:iwara_flow/features/update/update_dialog.dart';
+import 'package:iwara_flow/features/shared/widgets/sakura_glass.dart';
 import 'package:iwara_flow/data/models/block_rule.dart';
 import 'package:iwara_flow/data/models/comment.dart';
 import 'package:iwara_flow/data/models/download_task.dart';
@@ -38,6 +44,47 @@ import 'package:iwara_flow/features/images/image_detail_page.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
+import 'package:video_player_platform_interface/video_player_platform_interface.dart'
+    as platform;
+
+class _TestVideoPlatform extends platform.VideoPlayerPlatform {
+  final seeks = <Duration>[];
+
+  @override
+  Future<void> init() async {}
+  @override
+  Future<int> createWithOptions(platform.VideoCreationOptions options) async =>
+      1;
+  @override
+  Stream<platform.VideoEvent> videoEventsFor(int playerId) => Stream.value(
+    platform.VideoEvent(
+      eventType: platform.VideoEventType.initialized,
+      duration: const Duration(seconds: 120),
+      size: const Size(320, 180),
+    ),
+  );
+  @override
+  Widget buildViewWithOptions(platform.VideoViewOptions options) =>
+      const ColoredBox(color: Colors.white);
+  @override
+  Future<void> play(int playerId) async {}
+  @override
+  Future<void> pause(int playerId) async {}
+  @override
+  Future<void> dispose(int playerId) async {}
+  @override
+  Future<void> setVolume(int playerId, double volume) async {}
+  @override
+  Future<void> setLooping(int playerId, bool looping) async {}
+  @override
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  @override
+  Future<Duration> getPosition(int playerId) async =>
+      seeks.lastOrNull ?? Duration.zero;
+  @override
+  Future<void> seekTo(int playerId, Duration position) async =>
+      seeks.add(position);
+}
 
 class _MemDownloadStore implements DownloadTaskStore {
   @override
@@ -840,7 +887,10 @@ void main() {
       await tester.tap(drawerVideo);
       await tester.pumpAndSettle();
       for (final name in labels) {
-        expect(find.descendant(of: drawer, matching: find.text(name)), findsOneWidget);
+        expect(
+          find.descendant(of: drawer, matching: find.text(name)),
+          findsOneWidget,
+        );
       }
       await tester.tap(drawerVideo);
       await tester.pumpAndSettle();
@@ -848,7 +898,10 @@ void main() {
       await tester.tap(drawerImage);
       await tester.pumpAndSettle();
       for (final name in labels) {
-        expect(find.descendant(of: drawer, matching: find.text(name)), findsOneWidget);
+        expect(
+          find.descendant(of: drawer, matching: find.text(name)),
+          findsOneWidget,
+        );
       }
       await tester.tap(drawerImage);
       await tester.pumpAndSettle();
@@ -1367,29 +1420,19 @@ void main() {
           ),
           PlayerDragMode.none,
         );
-        // 非全屏（竖屏半屏）纵向滑动不劫持亮度/音量
-        expect(
-          BilibiliPlayerGestureLogic.resolveSingleFingerDragMode(
-            delta: const Offset(2, 18),
-            startX: 90,
-            startY: 100,
-            width: 400,
-            height: 240,
-            isFullscreen: false,
-          ),
-          PlayerDragMode.none,
-        );
-        expect(
-          BilibiliPlayerGestureLogic.resolveSingleFingerDragMode(
-            delta: const Offset(2, -18),
-            startX: 300,
-            startY: 100,
-            width: 400,
-            height: 240,
-            isFullscreen: false,
-          ),
-          PlayerDragMode.none,
-        );
+        PlayerDragMode portraitDrag(double x, double y) =>
+            BilibiliPlayerGestureLogic.resolveSingleFingerDragMode(
+              delta: const Offset(2, 18),
+              startX: x,
+              startY: y,
+              width: 400,
+              height: 240,
+              isFullscreen: false,
+            );
+        expect(portraitDrag(90, 14), PlayerDragMode.brightness);
+        expect(portraitDrag(300, 226), PlayerDragMode.volume);
+        expect(portraitDrag(90, 13), PlayerDragMode.none);
+        expect(portraitDrag(300, 227), PlayerDragMode.none);
         // 全屏状态下左侧亮度、右侧音量
         expect(
           BilibiliPlayerGestureLogic.resolveSingleFingerDragMode(
@@ -1481,8 +1524,14 @@ void main() {
           isTrue,
         );
 
-        expect(BilibiliPlayerGestureLogic.computeLongPressInitialSpeed(1.0), 2.0);
-        expect(BilibiliPlayerGestureLogic.computeLongPressInitialSpeed(2.0), 3.0);
+        expect(
+          BilibiliPlayerGestureLogic.computeLongPressInitialSpeed(1.0),
+          2.0,
+        );
+        expect(
+          BilibiliPlayerGestureLogic.computeLongPressInitialSpeed(2.0),
+          3.0,
+        );
         expect(BilibiliPlayerGestureLogic.resolveLongPressBoostSpeed(-60), 1.5);
         expect(BilibiliPlayerGestureLogic.resolveLongPressBoostSpeed(0), 2.0);
         expect(BilibiliPlayerGestureLogic.resolveLongPressBoostSpeed(60), 3.0);
@@ -1651,12 +1700,26 @@ void main() {
         await edgeSeek.up();
         expect(events, isEmpty);
 
-        // 3. 半屏纵向滑动不触发亮度/音量；全屏左侧亮度/右侧音量，避让上下 24px 边缘
+        // 3. 两种模式都支持左亮度、右音量，半屏上下避让 14px。
         events.clear();
         final portraitVert = await tester.startGesture(const Offset(80, 120));
         await portraitVert.moveBy(const Offset(0, -40));
         await portraitVert.up();
-        expect(events, isEmpty);
+        expect(events, ['brightnessStart', 'brightnessUpdate', 'verticalEnd']);
+        events.clear();
+        final portraitVolume = await tester.startGesture(
+          const Offset(320, 120),
+        );
+        await portraitVolume.moveBy(const Offset(0, 40));
+        await portraitVolume.up();
+        expect(events, ['volumeStart', 'volumeUpdate', 'verticalEnd']);
+        events.clear();
+        for (final y in [13.0, 227.0]) {
+          final edge = await tester.startGesture(Offset(80, y));
+          await edge.moveBy(Offset(0, y < 14 ? 40 : -40));
+          await edge.up();
+          expect(events, isEmpty);
+        }
 
         await pumpSurface(isFullscreen: true, isLocked: false);
         final fsBrightness = await tester.startGesture(const Offset(80, 120));
@@ -1695,9 +1758,15 @@ void main() {
 
         // 5. 全屏双指捏合触发 pinch 且中断待定单指手势
         events.clear();
-        final p1 = await tester.startGesture(const Offset(150, 120), pointer: 10);
+        final p1 = await tester.startGesture(
+          const Offset(150, 120),
+          pointer: 10,
+        );
         await tester.pump(const Duration(milliseconds: 120));
-        final p2 = await tester.startGesture(const Offset(250, 120), pointer: 11);
+        final p2 = await tester.startGesture(
+          const Offset(250, 120),
+          pointer: 11,
+        );
         expect(events, contains('pinchStart'));
         await tester.pump(const Duration(milliseconds: 300));
         expect(events, isNot(contains('longPressStart')));
@@ -1884,6 +1953,228 @@ void main() {
       },
     );
 
+    for (final dark in [false, true]) {
+      final theme = dark ? AppTheme.dark() : AppTheme.light();
+      testWidgets(
+        'player preserves seek state and only dims on native failure (dark=$dark)',
+        (tester) async {
+          final previous = platform.VideoPlayerPlatform.instance;
+          final video = _TestVideoPlatform();
+          platform.VideoPlayerPlatform.instance = video;
+          addTearDown(() => platform.VideoPlayerPlatform.instance = previous);
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+          messenger.setMockMessageHandler(
+            'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle',
+            (_) async => const StandardMessageCodec().encodeMessage([null]),
+          );
+          const device = MethodChannel(
+            'com.iwaraflow.iwara_flow/player_device',
+          );
+          int reads = 0, resets = 0;
+          double? brightness;
+          var fail = false;
+          Completer<double>? pendingBrightness;
+          Completer<double>? pendingVolume;
+          messenger.setMockMethodCallHandler(device, (call) async {
+            switch (call.method) {
+              case 'getBrightness':
+                reads++;
+                return pendingBrightness?.future ?? 0.10;
+              case 'getVolume':
+                return pendingVolume?.future ?? 0.40;
+              case 'setBrightness':
+                brightness = call.arguments['value'] as double;
+                if (fail) throw PlatformException(code: 'unavailable');
+                return true;
+              case 'setVolume':
+                return true;
+              case 'resetBrightness':
+                resets++;
+                return true;
+            }
+            throw MissingPluginException();
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: const Scaffold(
+                body: SizedBox(
+                  width: 320,
+                  height: 180,
+                  child: GestureVideoPlayer(
+                    title: 'Test',
+                    sources: [
+                      VideoSource(
+                        id: '1',
+                        name: 'HD',
+                        viewUrl: 'https://example.org/test.mp4',
+                        downloadUrl: '',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          final fallback = find.byKey(
+            const ValueKey('player_brightness_fallback'),
+          );
+          final center = find.byKey(const ValueKey('player_center_overlay'));
+          final bar = find.byType(BilibiliVideoProgressBar);
+          expect(reads, 1);
+          expect(fallback, findsNothing);
+          expect(tester.getSize(bar).height, 24);
+          final state = tester.state(bar);
+          final tap = await tester.startGesture(tester.getCenter(bar));
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(center, findsOneWidget);
+          expect(
+            find.descendant(of: center, matching: find.byType(BackdropFilter)),
+            findsOneWidget,
+          );
+          expect(tester.state(bar), same(state));
+          expect(video.seeks, isEmpty);
+          await tap.up();
+          await tester.pump();
+          expect(video.seeks, [const Duration(seconds: 60)]);
+          expect(center, findsNothing);
+
+          // 设备读取在拖动后才返回，不能把最新的亮度和音量覆盖掉。
+          pendingBrightness = Completer<double>();
+          final left = await tester.startGesture(const Offset(60, 90));
+          await left.moveBy(const Offset(0, -30));
+          await tester.pump();
+          expect(reads, 2);
+          expect(brightness, closeTo(0.10 + 30 / 122.4, 0.001));
+          expect(fallback, findsNothing);
+          pendingBrightness.complete(0.02);
+          await tester.pump();
+          expect(find.text('35%'), findsOneWidget);
+          pendingBrightness = null;
+          fail = true;
+          await left.moveBy(const Offset(0, -10));
+          await tester.pump();
+          expect(fallback, findsOneWidget);
+          fail = false;
+          await left.moveBy(const Offset(0, -10));
+          await tester.pump();
+          expect(fallback, findsNothing);
+          await left.up();
+          pendingVolume = Completer<double>();
+          final right = await tester.startGesture(const Offset(260, 90));
+          await tester.pump();
+          await right.moveBy(const Offset(0, -30));
+          await tester.pump();
+          pendingVolume.complete(0.01);
+          await tester.pump();
+          expect(find.text('65%'), findsOneWidget);
+          await right.up();
+          await tester.pump();
+          expect(center, findsNothing);
+          final hold = await tester.startGesture(const Offset(160, 80));
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(
+            find.byKey(const ValueKey('player_boost_pill')),
+            findsOneWidget,
+          );
+          await hold.up();
+          await tester.pump();
+          await tester.tapAt(const Offset(160, 80));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump(const Duration(milliseconds: 200));
+          await tester.binding.setSurfaceSize(const Size(568, 320));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await tester.pump();
+          for (final label in ['1.0x', 'HD']) {
+            await tester.tap(find.text(label));
+            await tester.pumpAndSettle();
+            expect(find.byType(SakuraSheetHandle), findsOneWidget);
+            if (label == '1.0x') {
+              await tester.ensureVisible(find.text('3.0x'));
+              await tester.pumpAndSettle();
+              expect(find.text('3.0x').hitTestable(), findsOneWidget);
+            }
+            await tester.tapAt(const Offset(20, 20));
+            await tester.pumpAndSettle();
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+          expect(resets, 1);
+          expect(tester.takeException(), isNull);
+        },
+      );
+
+      testWidgets(
+        'sakura dialog, download progress and floating snackbar at 320px (dark=$dark)',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(320, 568));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          SharedPreferences.setMockInitialValues({});
+          final updater = AppUpdateService(
+            settings: await SettingsStore.create(),
+            apkInstaller: (_) async => 'started',
+          );
+          addTearDown(updater.dispose);
+          final release = AppReleaseInfo(
+            tagName: 'v2.0.0',
+            version: '2.0.0',
+            title: '更新',
+            body: '更新说明与链接 https://example.org/notes\n' * 20,
+            publishedAt: DateTime(2026, 12, 23),
+            assetSizeBytes: 10485760,
+            htmlUrl: 'https://example.org',
+            downloadUrl: 'https://example.org/test.apk',
+          );
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: const Scaffold(body: Text('home')),
+            ),
+          );
+          final ctx = tester.element(find.text('home'));
+          expect(
+            theme.dialogTheme.backgroundColor,
+            dark ? const Color(0xFF231A2D) : const Color(0xFFFFFBFD),
+          );
+          expect(theme.dialogTheme.barrierColor, const Color(0x52180E1E));
+          expect(theme.bottomSheetTheme.backgroundColor, Colors.transparent);
+          expect(
+            theme.snackBarTheme.backgroundColor,
+            dark ? const Color(0xFF2A2035) : const Color(0xFFFFF4F8),
+          );
+          expect(
+            theme.snackBarTheme.contentTextStyle?.color,
+            theme.colorScheme.onSurface,
+          );
+          expect(theme.snackBarTheme.behavior, SnackBarBehavior.floating);
+          ScaffoldMessenger.of(
+            ctx,
+          ).showSnackBar(const SnackBar(content: Text('操作完成')));
+          await tester.pumpAndSettle();
+          expect(find.text('操作完成'), findsOneWidget);
+          ScaffoldMessenger.of(ctx).removeCurrentSnackBar();
+          unawaited(showAppUpdateDialog(ctx, release, service: updater));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsOneWidget);
+          expect(find.text('发现新版本'), findsOneWidget);
+          expect(find.text('下载并更新'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          await tester.tap(find.text('暂不更新'));
+          await tester.pumpAndSettle();
+          updater.isDownloading = true;
+          updater.totalBytes = 10485760;
+          updater.downloadedBytes = 5242880;
+          unawaited(showAppUpdateDialog(ctx, release, service: updater));
+          await tester.pumpAndSettle();
+          expect(find.text('50%'), findsOneWidget);
+          expect(find.text('取消下载'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
     testWidgets(
       'BilibiliVideoProgressBar commits taps, vertical drift, drags, and recovers cleanly from cancel',
       (WidgetTester tester) async {
@@ -1905,7 +2196,8 @@ void main() {
         var endCount = 0;
         var cancelCount = 0;
         Duration? lastEndPos;
-        StateSetter? outerSetState;
+        late StateSetter outerSetState;
+        var showHud = true;
 
         void resetCounters() {
           startCount = 0;
@@ -1955,6 +2247,7 @@ void main() {
                           ),
                           if (sliderDragPos != null)
                             const IgnorePointer(
+                              key: ValueKey<String>('player_center_overlay'),
                               child: Center(
                                 child: Text(
                                   'SEEK_PREVIEW_ACTIVE',
@@ -1962,39 +2255,47 @@ void main() {
                                 ),
                               ),
                             ),
-                          BilibiliPlayerHud(
-                            valueListenable: playerValue,
-                            title: 'Demo',
-                            speed: 1.0,
-                            qualityLabel: 'Source',
-                            showQualityButton: true,
-                            isFullscreen: false,
-                            sliderDragPos: sliderDragPos,
-                            onBack: () {},
-                            onTogglePlay: () {},
-                            onToggleFullscreen: () {},
-                            onOpenQuality: () {},
-                            onOpenSpeed: () {},
-                            onSliderDragStart: (_) {
-                              startCount++;
-                            },
-                            onSliderDragChanged: (pos) {
-                              updateCount++;
-                              setState(() => sliderDragPos = pos);
-                            },
-                            onSliderDragEnd: (pos) {
-                              endCount++;
-                              lastEndPos = pos;
-                              playerValue.value = playerValue.value.copyWith(
-                                position: pos,
-                              );
-                              setState(() => sliderDragPos = null);
-                            },
-                            onSliderDragCancel: () {
-                              cancelCount++;
-                              setState(() => sliderDragPos = null);
-                            },
-                          ),
+                          if (showHud)
+                            IgnorePointer(
+                              key: const ValueKey<String>('player_hud_layer'),
+                              ignoring: false,
+                              child: AnimatedOpacity(
+                                opacity: 1,
+                                duration: const Duration(milliseconds: 180),
+                                child: BilibiliPlayerHud(
+                                  valueListenable: playerValue,
+                                  title: 'Demo',
+                                  speed: 1.0,
+                                  qualityLabel: 'Source',
+                                  showQualityButton: true,
+                                  isFullscreen: false,
+                                  sliderDragPos: sliderDragPos,
+                                  onBack: () {},
+                                  onTogglePlay: () {},
+                                  onToggleFullscreen: () {},
+                                  onOpenQuality: () {},
+                                  onOpenSpeed: () {},
+                                  onSliderDragStart: (_) {
+                                    startCount++;
+                                  },
+                                  onSliderDragChanged: (pos) {
+                                    updateCount++;
+                                    setState(() => sliderDragPos = pos);
+                                  },
+                                  onSliderDragEnd: (pos) {
+                                    endCount++;
+                                    lastEndPos = pos;
+                                    playerValue.value = playerValue.value
+                                        .copyWith(position: pos);
+                                    setState(() => sliderDragPos = null);
+                                  },
+                                  onSliderDragCancel: () {
+                                    cancelCount++;
+                                    setState(() => sliderDragPos = null);
+                                  },
+                                ),
+                              ),
+                            ),
                         ],
                       );
                     },
@@ -2013,9 +2314,24 @@ void main() {
         final trackWidth = barRect.width - 20.0;
 
         // 1. 直接单击进度条约 25% 位置：立即跳转、不卡预览弹窗、不透传触发画面单击
-        await tester.tapAt(
+        final original = tester.state(barFinder);
+        final tap = await tester.startGesture(
           Offset(trackLeft + trackWidth * 0.25, barRect.center.dy),
         );
+        expect(startCount, 1, reason: 'pointer down at $barRect');
+        expect(sliderDragPos, isNotNull);
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('player_center_overlay')),
+          findsOneWidget,
+        );
+        expect(tester.state(barFinder), same(original));
+        expect(endCount, 0);
+        await tap.up();
         await tester.pump(const Duration(milliseconds: 260));
         expect(startCount, 1);
         expect(updateCount, 1);
@@ -2023,7 +2339,10 @@ void main() {
         expect(cancelCount, 0);
         expect(lastEndPos!.inSeconds, inInclusiveRange(41, 43));
         expect(sliderDragPos, isNull);
-        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsNothing,
+        );
         expect(singleTapCount, 0);
 
         // 2. 零间隔快速点击（down 与 up 之间无 pump）：同步提交 seek 并清除预览
@@ -2051,7 +2370,10 @@ void main() {
         expect(cancelCount, 0);
         expect(lastEndPos!.inSeconds, inInclusiveRange(82, 85));
         expect(sliderDragPos, isNull);
-        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsNothing,
+        );
 
         // 4. 横向拖动进度条：拖动期间显示预览且不提前 seek，松手仅提交一次
         resetCounters();
@@ -2060,7 +2382,10 @@ void main() {
         );
         await tester.pump();
         expect(sliderDragPos, isNotNull);
-        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsOneWidget,
+        );
         expect(endCount, 0);
         await drag.moveBy(const Offset(80, 0));
         await tester.pump();
@@ -2071,7 +2396,10 @@ void main() {
         expect(endCount, 1);
         expect(lastEndPos!.inSeconds, greaterThan(60));
         expect(sliderDragPos, isNull);
-        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsNothing,
+        );
 
         // 5. PointerCancelEvent：触发 cancel 并清理预览，且后续点击立即可用
         resetCounters();
@@ -2085,7 +2413,10 @@ void main() {
         expect(cancelCount, 1);
         expect(endCount, 0);
         expect(sliderDragPos, isNull);
-        expect(find.byKey(const ValueKey<String>('seek_preview_marker')), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('seek_preview_marker')),
+          findsNothing,
+        );
 
         resetCounters();
         await tester.tapAt(
@@ -2118,7 +2449,21 @@ void main() {
         expect(endCount, 1);
         expect(lastEndPos!.inSeconds, inInclusiveRange(65, 68));
         expect(sliderDragPos, isNull);
-        expect(outerSetState, isNotNull);
+        // 7. 拖动中 HUD 被移除时，下一帧取消一次，松手不再提交。
+        resetCounters();
+        final interrupted = await tester.startGesture(barRect.center);
+        await tester.pump();
+        outerSetState(() => showHud = false);
+        await tester.pump();
+        await interrupted.up();
+        await tester.pump();
+        expect(cancelCount, 1);
+        expect(endCount, 0);
+        expect(sliderDragPos, isNull);
+        expect(
+          find.byKey(const ValueKey('player_center_overlay')),
+          findsNothing,
+        );
       },
     );
 

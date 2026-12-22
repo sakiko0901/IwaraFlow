@@ -24,9 +24,11 @@ void showVideoActionsSheet(
     builder: (ctx) => SakuraGlassSurface(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
       child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
           children: <Widget>[
+            const SakuraSheetHandle(),
             ListTile(
               leading: const Icon(Icons.comment_outlined),
               title: Text(

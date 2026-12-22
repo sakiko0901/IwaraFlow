@@ -53,43 +53,90 @@ Future<void> showAppUpdateDialog(
           listenable: updater,
           builder: (ctx, _) {
             final busy = updater.isDownloading;
-            final progress = updater.downloadProgress;
+            final colors = Theme.of(ctx).colorScheme;
+            final message = tip ?? updater.lastError;
+            final metadata = [
+              if (release.publishedAt != null)
+                release.publishedAt.toString().split(' ').first,
+              if (release.assetSizeBytes != null)
+                _size(release.assetSizeBytes!),
+            ].join(' · ');
             return PopScope(
               canPop: !busy,
               child: AlertDialog(
-                title: const Text('发现新版本'),
-                content: SingleChildScrollView(
+                insetPadding: const EdgeInsets.all(16),
+                scrollable: true,
+                titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 0),
+                contentPadding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+                actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                title: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 19,
+                      backgroundColor: colors.secondaryContainer,
+                      foregroundColor: colors.onSecondaryContainer,
+                      child: const Icon(Icons.system_update_rounded, size: 21),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(child: Text('发现新版本')),
+                  ],
+                ),
+                content: SizedBox(
+                  width: 380,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Chip(
-                        label: Text(
-                          'v${updater.currentVersion} → v${release.version}',
-                        ),
+                      _UpdateBadge(
+                        'v${updater.currentVersion} → v${release.version}',
                       ),
-                      Text(
-                        [
-                          if (release.publishedAt != null)
-                            release.publishedAt.toString().split(' ').first,
-                          if (release.assetSizeBytes != null)
-                            _size(release.assetSizeBytes!),
-                        ].join(' · '),
-                      ),
-                      const SizedBox(height: 12),
-                      LinkifiedSelectableText(
-                        text: release.body.isEmpty
-                            ? release.title
-                            : release.body,
-                      ),
-                      if (busy) ...[
-                        LinearProgressIndicator(value: progress),
+                      if (metadata.isNotEmpty) ...[
+                        const SizedBox(height: 6),
                         Text(
-                          '${_size(updater.downloadedBytes)} / ${progress == null ? "未知" : _size(updater.totalBytes)} ${progress == null ? "" : "${(progress * 100).round()}%"}',
+                          metadata,
+                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
                         ),
                       ],
-                      if (tip != null || updater.lastError != null)
-                        Text(tip ?? updater.lastError!),
+                      const SizedBox(height: 12),
+                      _UpdateCard(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: MediaQuery.sizeOf(ctx).height * 0.25,
+                          ),
+                          child: SingleChildScrollView(
+                            primary: false,
+                            child: LinkifiedSelectableText(
+                              text: release.body.isEmpty
+                                  ? release.title
+                                  : release.body,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (busy) ...[
+                        const SizedBox(height: 10),
+                        _DownloadProgress(updater),
+                      ],
+                      if (message != null) ...[
+                        const SizedBox(height: 10),
+                        _UpdateCard(
+                          warning: true,
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.info_outline_rounded,
+                                color: colors.error,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(message)),
+                            ],
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -137,4 +184,94 @@ Future<void> showAppUpdateDialog(
       },
     ),
   );
+}
+
+class _UpdateBadge extends StatelessWidget {
+  const _UpdateBadge(this.label);
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: ShapeDecoration(
+        color: colors.secondaryContainer,
+        shape: const StadiumBorder(),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: colors.onSecondaryContainer,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+}
+
+class _UpdateCard extends StatelessWidget {
+  const _UpdateCard({required this.child, this.warning = false});
+  final Widget child;
+  final bool warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: warning
+            ? colors.error.withValues(alpha: 0.08)
+            : colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: warning
+              ? colors.error.withValues(alpha: 0.22)
+              : colors.outlineVariant,
+        ),
+      ),
+      child: child,
+    );
+  }
+}
+
+class _DownloadProgress extends StatelessWidget {
+  const _DownloadProgress(this.updater);
+  final AppUpdateService updater;
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = updater.downloadProgress;
+    final total = progress == null ? '未知' : _size(updater.totalBytes);
+    return _UpdateCard(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${_size(updater.downloadedBytes)} / $total',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              if (progress != null)
+                _UpdateBadge('${(progress * 100).round()}%'),
+            ],
+          ),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: progress,
+            minHeight: 6,
+            borderRadius: BorderRadius.circular(3),
+            backgroundColor: Theme.of(context).colorScheme.outlineVariant,
+          ),
+        ],
+      ),
+    );
+  }
 }

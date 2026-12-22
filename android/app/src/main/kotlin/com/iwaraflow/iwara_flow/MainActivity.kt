@@ -61,6 +61,13 @@ class MainActivity : FlutterActivity() {
                         if (current >= 0f) {
                             result.success(current.toDouble().coerceIn(0.01, 1.0))
                         } else {
+                            val f = Settings.System.getFloat(
+                                contentResolver, "screen_brightness_float", Float.NaN
+                            )
+                            if (!f.isNaN() && f >= 0f && f <= 1f) {
+                                result.success(f.toDouble().coerceIn(0.01, 1.0))
+                                return@setMethodCallHandler
+                            }
                             val sys = Settings.System.getInt(
                                 contentResolver,
                                 Settings.System.SCREEN_BRIGHTNESS,
@@ -76,7 +83,15 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 255
                             }
-                            val effectiveMax = if (sys > rawMax && sys <= 4095) 4095 else rawMax
+                            val effectiveMax = when {
+                                sys <= rawMax -> rawMax
+                                sys <= 1023 -> 1023
+                                sys <= 2047 -> 2047
+                                sys <= 4095 -> 4095
+                                sys <= 8191 -> 8191
+                                sys <= 16383 -> 16383
+                                else -> sys
+                            }
                             result.success((sys.toDouble() / effectiveMax.toDouble()).coerceIn(0.01, 1.0))
                         }
                     }

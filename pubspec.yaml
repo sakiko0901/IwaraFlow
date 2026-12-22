@@ -52,6 +52,7 @@ dependencies:
   native_dio_adapter: ^1.8.0
 
 dev_dependencies:
+  video_player_platform_interface: ^6.9.0
   flutter_test:
     sdk: flutter
 

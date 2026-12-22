@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -8,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:iwara_flow/core/utils/format_utils.dart';
 import 'package:iwara_flow/data/models/video_source.dart';
+import 'package:iwara_flow/features/shared/widgets/sakura_glass.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -39,7 +41,10 @@ class _PlayerCore extends ChangeNotifier {
   double _speed;
   double _volume = 1.0;
   double _brightness = 1.0;
-  bool _usingNativeBrightness = false;
+  bool _useFallbackBrightnessOverlay = false;
+  bool _hasCustomNativeBrightness = false;
+  int _brightnessEpoch = 0;
+  int _volumeEpoch = 0;
   bool _usingNativeVolume = false;
   bool _isLocked = false;
   bool _isInitializing = true;
@@ -51,7 +56,8 @@ class _PlayerCore extends ChangeNotifier {
   double get speed => _speed;
   double get volume => _volume;
   double get brightness => _brightness;
-  bool get usingNativeBrightness => _usingNativeBrightness;
+  bool get useFallbackBrightnessOverlay => _useFallbackBrightnessOverlay;
+  bool get _isAndroid => defaultTargetPlatform == TargetPlatform.android;
   bool get isLocked => _isLocked;
   bool get isInitializing => _isInitializing;
   String? get error => _error;
@@ -66,11 +72,17 @@ class _PlayerCore extends ChangeNotifier {
   }
 
   Future<void> syncDeviceLevels() async {
-    if (!Platform.isAndroid || _disposed) return;
+    if (!_isAndroid || _disposed) return;
+    final bEpoch = _brightnessEpoch;
+    final vEpoch = _volumeEpoch;
     var changed = false;
     try {
       final bright = await _deviceChannel.invokeMethod<double>('getBrightness');
-      if (bright != null && !_disposed) {
+      if (bright != null &&
+          !_disposed &&
+          bEpoch == _brightnessEpoch &&
+          !_hasCustomNativeBrightness &&
+          !_useFallbackBrightnessOverlay) {
         final next = bright.clamp(0.01, 1.0);
         if ((next - _brightness).abs() > 0.001) {
           _brightness = next;
@@ -82,7 +94,7 @@ class _PlayerCore extends ChangeNotifier {
     }
     try {
       final vol = await _deviceChannel.invokeMethod<double>('getVolume');
-      if (vol != null && !_disposed) {
+      if (vol != null && !_disposed && vEpoch == _volumeEpoch) {
         _volume = vol.clamp(0.0, 1.0);
         _usingNativeVolume = true;
         final ctrl = _controller;
@@ -289,14 +301,15 @@ class _PlayerCore extends ChangeNotifier {
   }
 
   Future<void> setVolume(double value) async {
+    final epoch = ++_volumeEpoch;
     _volume = value.clamp(0.0, 1.0);
     notifyListeners();
-    if (Platform.isAndroid) {
+    if (_isAndroid) {
       try {
-        await _deviceChannel.invokeMethod<bool>(
-          'setVolume',
-          <String, dynamic>{'value': _volume},
-        );
+        await _deviceChannel.invokeMethod<bool>('setVolume', <String, dynamic>{
+          'value': _volume,
+        });
+        if (_disposed || epoch != _volumeEpoch) return;
         _usingNativeVolume = true;
         final ctrl = _controller;
         if (ctrl != null) {
@@ -304,45 +317,50 @@ class _PlayerCore extends ChangeNotifier {
         }
         return;
       } catch (_) {
+        if (_disposed || epoch != _volumeEpoch) return;
         _usingNativeVolume = false;
       }
     }
     await _controller?.setVolume(_volume);
   }
 
-  void setBrightness(double value) {
+  Future<void> setBrightness(double value) async {
+    final epoch = ++_brightnessEpoch;
     _brightness = value.clamp(0.01, 1.0);
+    if (!_isAndroid) _useFallbackBrightnessOverlay = true;
     notifyListeners();
-    if (Platform.isAndroid) {
-      unawaited(
-        _deviceChannel
-            .invokeMethod<bool>(
-              'setBrightness',
-              <String, dynamic>{'value': _brightness},
-            )
-            .then((_) {
-              if (!_disposed && !_usingNativeBrightness) {
-                _usingNativeBrightness = true;
-                notifyListeners();
-              }
-            })
-            .catchError((_) {
-              if (!_disposed && _usingNativeBrightness) {
-                _usingNativeBrightness = false;
-                notifyListeners();
-              }
-            }),
-      );
+    if (!_isAndroid) return;
+
+    bool applied;
+    try {
+      applied =
+          await _deviceChannel.invokeMethod<bool>(
+            'setBrightness',
+            <String, dynamic>{'value': _brightness},
+          ) ==
+          true;
+    } catch (_) {
+      applied = false;
+    }
+    // 即使手势已经结束，成功写入的窗口亮度也要在退出时恢复。
+    if (applied) _hasCustomNativeBrightness = true;
+    if (_disposed) {
+      resetDeviceBrightness();
+      return;
+    }
+    if (epoch != _brightnessEpoch) return;
+    final fallback = !applied;
+    if (_useFallbackBrightnessOverlay != fallback) {
+      _useFallbackBrightnessOverlay = fallback;
+      notifyListeners();
     }
   }
 
   void resetDeviceBrightness() {
-    if (!Platform.isAndroid || !_usingNativeBrightness) return;
-    _usingNativeBrightness = false;
+    if (!_isAndroid || !_hasCustomNativeBrightness) return;
+    _hasCustomNativeBrightness = false;
     unawaited(
-      _deviceChannel
-          .invokeMethod<void>('resetBrightness')
-          .catchError((_) {}),
+      _deviceChannel.invokeMethod<void>('resetBrightness').catchError((_) {}),
     );
   }
 
@@ -364,8 +382,8 @@ class _PlayerCore extends ChangeNotifier {
 
 /// 手势增强播放器：对齐 Bilibili 移动端手势逻辑：
 /// - 半屏（非全屏）：单击显隐控制栏、双击播放/暂停、长按临时倍速（左右滑调速）、
-///   任意区域左右滑调整进度（上滑取消，避让系统侧滑返回边缘）；纵向滑动交由页面滚动，不劫持亮度/音量。
-/// - 横屏全屏：额外开放左侧亮度/右侧音量（原生系统级控制）、双指捏合缩放与平移、防误触锁屏（含返回键拦截）。
+///   任意区域左右滑调整进度（上滑取消，避让系统侧滑返回边缘）；左侧纵滑调亮度，右侧纵滑调音量。
+/// - 横屏全屏：在半屏手势基础上支持双指捏合缩放与平移、防误触锁屏（含返回键拦截）。
 enum PlayerDragMode { none, undecided, seek, brightness, volume, pinchZoom }
 
 /// 仿 Bilibili 移动端播放器的纯手势判定与数值映射逻辑。
@@ -374,6 +392,7 @@ class BilibiliPlayerGestureLogic {
 
   static const double dragActivationSlop = 10.0;
   static const double horizontalEdgeGuard = 20.0;
+  static const double portraitVerticalEdgeGuard = 14.0;
   static const double fullscreenVerticalEdgeGuard = 24.0;
   static const double seekCancelUpwardDelta = 56.0;
   static const double seekCancelTopEdgeY = 18.0;
@@ -382,6 +401,7 @@ class BilibiliPlayerGestureLogic {
   static const double doubleTapSlop = 48.0;
   static const double longPressSlideStep = 56.0;
 
+  /// 半屏和全屏均支持左亮度、右音量，上下边缘分别留出 14 和 24 像素。
   static PlayerDragMode resolveSingleFingerDragMode({
     required Offset delta,
     required double startX,
@@ -402,13 +422,11 @@ class BilibiliPlayerGestureLogic {
       }
       return PlayerDragMode.seek;
     }
-    // Bilibili 竖屏半屏模式下不劫持纵向滑动调亮度/音量。
-    if (!isFullscreen) {
-      return PlayerDragMode.none;
-    }
-    if (height > fullscreenVerticalEdgeGuard * 2 &&
-        (startY < fullscreenVerticalEdgeGuard ||
-            startY > height - fullscreenVerticalEdgeGuard)) {
+    final verticalGuard = isFullscreen
+        ? fullscreenVerticalEdgeGuard
+        : portraitVerticalEdgeGuard;
+    if (height > verticalGuard * 2 &&
+        (startY < verticalGuard || startY > height - verticalGuard)) {
       return PlayerDragMode.none;
     }
     return startX < width / 2
@@ -512,6 +530,8 @@ class BilibiliPlayerGestureSurface extends StatefulWidget {
   final bool isFullscreen;
   final bool isLocked;
   final Size viewportSize;
+
+  /// 保留原回调名；半屏与全屏下未锁定时均同步设备状态。
   final VoidCallback? onPointerDownInFullscreen;
   final VoidCallback onSingleTap;
   final VoidCallback onDoubleTap;
@@ -567,10 +587,8 @@ class _BilibiliPlayerGestureSurfaceState
       _dragMode = PlayerDragMode.undecided;
       _isLongPressBoosting = false;
 
-      if (widget.isFullscreen && !widget.isLocked) {
-        widget.onPointerDownInFullscreen?.call();
-      }
       if (!widget.isLocked) {
+        widget.onPointerDownInFullscreen?.call();
         _longPressTimer?.cancel();
         _longPressTimer = Timer(
           BilibiliPlayerGestureLogic.longPressTriggerDelay,
@@ -763,11 +781,14 @@ class _BilibiliPlayerGestureSurfaceState
       } else {
         _singleTapTimer?.cancel();
         _pendingTapPosition = event.localPosition;
-        _singleTapTimer = Timer(BilibiliPlayerGestureLogic.doubleTapTimeout, () {
-          _singleTapTimer = null;
-          _pendingTapPosition = null;
-          if (mounted) widget.onSingleTap();
-        });
+        _singleTapTimer = Timer(
+          BilibiliPlayerGestureLogic.doubleTapTimeout,
+          () {
+            _singleTapTimer = null;
+            _pendingTapPosition = null;
+            if (mounted) widget.onSingleTap();
+          },
+        );
       }
     }
   }
@@ -840,21 +861,20 @@ class GestureVideoPlayer extends StatefulWidget {
     this.localFilePath,
     this.onRequestFreshSources,
     this.onBack,
-  })  : _externalCore = null,
-        isFullscreen = false;
+  }) : _externalCore = null,
+       isFullscreen = false;
 
-  const GestureVideoPlayer._fullscreen({
-    required _PlayerCore core,
-  })  : _externalCore = core,
-        title = '',
-        sources = const <VideoSource>[],
-        mediaHeaders = const <String, String>{},
-        initialQuality = 'Source',
-        initialSpeed = 1.0,
-        localFilePath = null,
-        onRequestFreshSources = null,
-        onBack = null,
-        isFullscreen = true;
+  const GestureVideoPlayer._fullscreen({required _PlayerCore core})
+    : _externalCore = core,
+      title = '',
+      sources = const <VideoSource>[],
+      mediaHeaders = const <String, String>{},
+      initialQuality = 'Source',
+      initialSpeed = 1.0,
+      localFilePath = null,
+      onRequestFreshSources = null,
+      onBack = null,
+      isFullscreen = true;
 
   final String title;
   final List<VideoSource> sources;
@@ -951,6 +971,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
   }
 
   void _clearSliderDrag({bool restartTimer = true}) {
+    if (!mounted) return;
     if (_sliderDragPos == null && _sliderDragStartPos == null) return;
     setState(() {
       _sliderDragStartPos = null;
@@ -1031,68 +1052,75 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
 
   void _openQualityPicker() {
     if (_core.sources.isEmpty) return;
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            const ListTile(
-              title: Text(
-                '选择播放清晰度',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-            ...List<Widget>.generate(_core.sources.length, (idx) {
-              final src = _core.sources[idx];
-              final selected = idx == _core.selectedSourceIndex;
-              return ListTile(
-                leading: Icon(
-                  selected ? Icons.check_circle : Icons.hd_outlined,
-                  color: selected ? Theme.of(context).colorScheme.primary : null,
-                ),
-                title: Text(src.name),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  _core.switchQuality(idx);
-                },
-              );
-            }),
-          ],
-        ),
-      ),
+    _openPicker(
+      title: '选择播放清晰度',
+      icon: Icons.hd_outlined,
+      options: [for (final source in _core.sources) source.name],
+      selectedIndex: _core.selectedSourceIndex,
+      onSelected: _core.switchQuality,
     );
   }
 
   void _openSpeedPicker() {
     const speeds = <double>[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+    _openPicker(
+      title: '选择播放倍速',
+      icon: Icons.speed_rounded,
+      options: [for (final speed in speeds) '${speed}x'],
+      selectedIndex: speeds.indexWhere((s) => (_core.speed - s).abs() < 0.01),
+      onSelected: (index) => _core.setSpeed(speeds[index]),
+    );
+  }
+
+  void _openPicker({
+    required String title,
+    required IconData icon,
+    required List<String> options,
+    required int selectedIndex,
+    required ValueChanged<int> onSelected,
+  }) {
+    final colors = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            const ListTile(
-              title: Text(
-                '选择播放倍速',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-            ),
-            ...speeds.map((s) {
-              final selected = (_core.speed - s).abs() < 0.01;
-              return ListTile(
-                leading: Icon(
-                  selected ? Icons.check_circle : Icons.speed_rounded,
-                  color: selected ? Theme.of(context).colorScheme.primary : null,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SakuraGlassSurface(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SakuraSheetHandle(),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    title,
+                    style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
-                title: Text('${s}x'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  _core.setSpeed(s);
-                },
-              );
-            }),
-          ],
+                for (final (index, label) in options.indexed)
+                  ListTile(
+                    shape: const StadiumBorder(),
+                    selected: index == selectedIndex,
+                    selectedTileColor: colors.secondaryContainer,
+                    selectedColor: colors.onSecondaryContainer,
+                    leading: Icon(icon),
+                    title: Text(label),
+                    trailing: index == selectedIndex
+                        ? const Icon(Icons.check_rounded)
+                        : null,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      onSelected(index);
+                    },
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1117,7 +1145,8 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
       builder: (context, constraints) {
         final viewport = Size(constraints.maxWidth, constraints.maxHeight);
         final hudVisible = !_core.isLocked && _showControls && ctrl != null;
-        final showSeekOverlay = _activeOverlayDragMode == PlayerDragMode.seek &&
+        final showSeekOverlay =
+            _activeOverlayDragMode == PlayerDragMode.seek &&
             _seekDragTargetPos != null &&
             ctrl != null;
         final showSliderPreview = _sliderDragPos != null && ctrl != null;
@@ -1128,7 +1157,8 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
             ((!_showControls && !_core.isLocked) || showSeekOverlay) &&
             ctrl != null &&
             ctrl.value.isInitialized;
-        final showLockButton = widget.isFullscreen &&
+        final showLockButton =
+            widget.isFullscreen &&
             _showControls &&
             !_isLongPressBoosting &&
             !showSeekOverlay &&
@@ -1141,6 +1171,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
             children: <Widget>[
               if (ctrl != null && ctrl.value.isInitialized)
                 ClipRect(
+                  key: const ValueKey<String>('player_video_layer'),
                   child: Transform.translate(
                     offset: widget.isFullscreen ? _videoOffset : Offset.zero,
                     child: Transform.scale(
@@ -1157,9 +1188,10 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                   ),
                 ),
 
-              // 仅在非原生窗口亮度控制（或回退平台）时叠加遮罩。
-              if (!_core.usingNativeBrightness && _core.brightness < 0.99)
+              // 仅在用户调节亮度且原生控制不可用时叠加遮罩。
+              if (_core.useFallbackBrightnessOverlay && _core.brightness < 0.99)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_brightness_fallback'),
                   child: Container(
                     color: Colors.black.withValues(
                       alpha: (1.0 - _core.brightness) * 0.85,
@@ -1169,6 +1201,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
 
               // Bilibili 手势状态机（原始指针事件驱动，无手势竞技场延迟）
               Positioned.fill(
+                key: const ValueKey<String>('player_gesture_surface'),
                 child: BilibiliPlayerGestureSurface(
                   isFullscreen: widget.isFullscreen,
                   isLocked: _core.isLocked,
@@ -1303,9 +1336,10 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                     if (viewport.height <= 0) return;
                     final next =
                         (_dragStartLevel +
-                                cumulativeDeltaY / (viewport.height * 0.68))
+                                cumulativeDeltaY /
+                                    math.max(120.0, viewport.height * 0.68))
                             .clamp(0.01, 1.0);
-                    _core.setBrightness(next);
+                    unawaited(_core.setBrightness(next));
                   },
                   onVolumeStart: () {
                     _hideTimer?.cancel();
@@ -1319,7 +1353,8 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                     if (viewport.height <= 0) return;
                     final next =
                         (_dragStartLevel +
-                                cumulativeDeltaY / (viewport.height * 0.68))
+                                cumulativeDeltaY /
+                                    math.max(120.0, viewport.height * 0.68))
                             .clamp(0.0, 1.0);
                     _core.setVolume(next);
                   },
@@ -1374,6 +1409,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
 
               if (_core.isInitializing)
                 const IgnorePointer(
+                  key: ValueKey<String>('player_loading_overlay'),
                   child: Center(
                     child: CircularProgressIndicator(color: Colors.white),
                   ),
@@ -1381,6 +1417,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
 
               if (_core.error != null)
                 Center(
+                  key: const ValueKey<String>('player_error_overlay'),
                   child: Padding(
                     padding: const EdgeInsets.all(20),
                     child: Column(
@@ -1411,19 +1448,22 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               if ((_core.isInitializing || _core.error != null) &&
                   (widget.isFullscreen || widget.onBack != null))
                 Positioned(
+                  key: const ValueKey<String>('player_error_back'),
                   top: 4,
                   left: 4,
                   child: IconButton(
                     color: Colors.white,
                     icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed:
-                        widget.isFullscreen ? _exitFullscreen : widget.onBack,
+                    onPressed: widget.isFullscreen
+                        ? _exitFullscreen
+                        : widget.onBack,
                   ),
                 ),
 
               // 长按倍速提示（档位高亮 + 左右滑调速）
               if (_isLongPressBoosting)
                 Positioned(
+                  key: const ValueKey<String>('player_boost_pill'),
                   top: 16,
                   left: 0,
                   right: 0,
@@ -1441,12 +1481,13 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               // 进度拖拽 / Slider 拖动预览提示（全部透传点击，避免遮挡双击/单击）
               if (showSeekOverlay)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_center_overlay'),
                   child: Center(
                     child: _seekCancelled
                         ? const _FloatingPill(
                             icon: Icons.close_rounded,
                             text: '松手取消进度调整',
-                            backgroundColor: Color(0xD9B91C1C),
+                            backgroundColor: Color(0xAD9F1239),
                           )
                         : _SeekPreviewPill(
                             target: _seekDragTargetPos!,
@@ -1459,6 +1500,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                 )
               else if (showSliderPreview)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_center_overlay'),
                   child: Center(
                     child: _SeekPreviewPill(
                       target: _sliderDragPos!,
@@ -1471,6 +1513,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                 )
               else if (showBarOverlay)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_center_overlay'),
                   child: Center(
                     child: _LevelBarPill(
                       icon: _activeOverlayDragMode == PlayerDragMode.brightness
@@ -1490,6 +1533,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                 )
               else if (_transientHint != null && !_isLongPressBoosting)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_center_overlay'),
                   child: Center(
                     child: _FloatingPill(
                       icon: _transientIcon,
@@ -1501,6 +1545,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               // 全屏放大后提供还原画面快捷按钮
               if (widget.isFullscreen && _videoScale > 1.02 && !_isPinching)
                 Positioned(
+                  key: const ValueKey<String>('player_reset_zoom'),
                   bottom: _showControls && !_core.isLocked ? 78 : 18,
                   left: 0,
                   right: 0,
@@ -1521,6 +1566,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               // 隐藏控制栏或手势拖拽进度时的底部迷你进度条
               if (showMiniBar)
                 Positioned(
+                  key: const ValueKey<String>('player_mini_bar'),
                   left: 0,
                   right: 0,
                   bottom: 0,
@@ -1558,6 +1604,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               // 控制栏 HUD（平滑淡入淡出）
               if (ctrl != null && !_core.isLocked)
                 IgnorePointer(
+                  key: const ValueKey<String>('player_hud_layer'),
                   ignoring: !hudVisible,
                   child: AnimatedOpacity(
                     opacity: hudVisible ? 1 : 0,
@@ -1611,6 +1658,7 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
               // 全屏防误触锁屏/解锁悬浮按钮（对齐 Bilibili 左侧居中位置）
               if (showLockButton)
                 Positioned.fill(
+                  key: const ValueKey<String>('player_lock_layer'),
                   child: SafeArea(
                     child: Align(
                       alignment: Alignment.centerLeft,
@@ -1639,14 +1687,8 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
                               );
                               _restartHideTimer();
                             },
-                            child: Container(
-                              width: 44,
-                              height: 44,
-                              decoration: BoxDecoration(
-                                color: Colors.black54,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white24),
-                              ),
+                            child: _PlayerGlassPill(
+                              padding: const EdgeInsets.all(11),
                               child: Icon(
                                 _core.isLocked
                                     ? Icons.lock_rounded
@@ -1689,6 +1731,58 @@ class _GestureVideoPlayerState extends State<GestureVideoPlayer> {
   }
 }
 
+class _PlayerGlassPill extends StatelessWidget {
+  const _PlayerGlassPill({
+    required this.child,
+    required this.padding,
+    this.color = tint,
+  });
+
+  static const tint = Color(0x8A1E1626);
+  final Widget child;
+  final EdgeInsets padding;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(22));
+    final solid = MediaQuery.highContrastOf(context);
+    final content = Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: solid ? color.withAlpha(255) : color,
+        borderRadius: radius,
+        border: Border.all(color: const Color(0x3DFFE4EF), width: 0.7),
+      ),
+      child: DefaultTextStyle.merge(
+        style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+        child: child,
+      ),
+    );
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x33180E1E),
+            blurRadius: 12,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: solid
+            ? content
+            : BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: content,
+              ),
+      ),
+    );
+  }
+}
+
 class _LongPressBoostPill extends StatelessWidget {
   const _LongPressBoostPill({
     required this.activeSpeed,
@@ -1706,13 +1800,9 @@ class _LongPressBoostPill extends StatelessWidget {
         ? const <double>[2.0, 3.0]
         : const <double>[1.5, 2.0, 3.0];
 
-    return Container(
+    return _PlayerGlassPill(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.black87,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white24),
-      ),
+
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -1741,12 +1831,15 @@ class _LongPressBoostPill extends StatelessWidget {
             ),
           ],
           const SizedBox(width: 8),
-          const Text(
-            '倍速播放中 · 左右滑调速',
-            style: TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w600,
-              fontSize: 12,
+          const Flexible(
+            child: Text(
+              '倍速播放中 · 左右滑调速',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                fontSize: 12,
+              ),
             ),
           ),
         ],
@@ -1759,7 +1852,7 @@ class _FloatingPill extends StatelessWidget {
   const _FloatingPill({
     this.icon,
     required this.text,
-    this.backgroundColor = Colors.black87,
+    this.backgroundColor = _PlayerGlassPill.tint,
   });
 
   final IconData? icon;
@@ -1768,13 +1861,9 @@ class _FloatingPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return _PlayerGlassPill(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: backgroundColor,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white24),
-      ),
+      color: backgroundColor,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -1782,12 +1871,14 @@ class _FloatingPill extends StatelessWidget {
             Icon(icon, color: Colors.white, size: 18),
             const SizedBox(width: 6),
           ],
-          Text(
-            text,
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w600,
-              fontSize: 13,
+          Flexible(
+            child: Text(
+              text,
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
+              ),
             ),
           ),
         ],
@@ -1820,18 +1911,15 @@ class _SeekPreviewPill extends StatelessWidget {
         ? (target.inMilliseconds / durMs).clamp(0.0, 1.0)
         : 0.0;
 
-    return Container(
+    return _PlayerGlassPill(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.black87,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white24),
-      ),
+
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               Text(
                 '${FormatUtils.formatDuration(target)} / '
@@ -1857,7 +1945,7 @@ class _SeekPreviewPill extends StatelessWidget {
           SizedBox(
             width: 120,
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
+              borderRadius: BorderRadius.circular(99),
               child: LinearProgressIndicator(
                 value: progress,
                 minHeight: 3.5,
@@ -1894,13 +1982,9 @@ class _LevelBarPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return _PlayerGlassPill(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.black87,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white24),
-      ),
+
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -1909,7 +1993,7 @@ class _LevelBarPill extends StatelessWidget {
           SizedBox(
             width: 110,
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(2),
+              borderRadius: BorderRadius.circular(99),
               child: LinearProgressIndicator(
                 value: value.clamp(0.0, 1.0),
                 minHeight: 4,
@@ -1984,16 +2068,14 @@ class _BilibiliVideoProgressBarState extends State<BilibiliVideoProgressBar> {
   Duration? _pendingTarget;
 
   @override
-  void deactivate() {
-    _activePointerId = null;
-    _pendingTarget = null;
-    super.deactivate();
-  }
-
-  @override
   void dispose() {
-    _activePointerId = null;
-    _pendingTarget = null;
+    if (_activePointerId != null) {
+      _activePointerId = null;
+      _pendingTarget = null;
+      // 帧结束时 State 已卸载，提前保存回调，避免访问失效的 widget。
+      final cancel = widget.onSeekCancel;
+      WidgetsBinding.instance.addPostFrameCallback((_) => cancel?.call());
+    }
     super.dispose();
   }
 
@@ -2247,7 +2329,11 @@ class BilibiliPlayerHud extends StatelessWidget {
   final ValueChanged<Duration> onSliderDragEnd;
   final VoidCallback? onSliderDragCancel;
 
-  Widget _wrapSafeArea(Widget child, {required bool top, required bool bottom}) {
+  Widget _wrapSafeArea(
+    Widget child, {
+    required bool top,
+    required bool bottom,
+  }) {
     if (!isFullscreen) return child;
     return SafeArea(top: top, bottom: bottom, child: child);
   }

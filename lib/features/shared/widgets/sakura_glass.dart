@@ -67,6 +67,27 @@ class SakuraAmbientBackground extends StatelessWidget {
   }
 }
 
+class SakuraSheetHandle extends StatelessWidget {
+  const SakuraSheetHandle({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 10),
+        width: 36,
+        height: 4,
+        decoration: BoxDecoration(
+          color: Theme.of(
+            context,
+          ).colorScheme.onSurfaceVariant.withValues(alpha: 0.32),
+          borderRadius: BorderRadius.circular(2),
+        ),
+      ),
+    );
+  }
+}
+
 /// 仅用于弹层、抽屉等独立浮层；固定顶栏/底栏请优先使用 [SakuraGradientBlurBar]。
 class SakuraGlassSurface extends StatelessWidget {
   const SakuraGlassSurface({

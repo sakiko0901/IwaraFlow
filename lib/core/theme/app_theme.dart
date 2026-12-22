@@ -55,6 +55,51 @@ class AppTheme {
           TargetPlatform.linux: SakuraPageTransitionsBuilder(),
         },
       ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: dark
+            ? const Color(0xFF231A2D)
+            : const Color(0xFFFFFBFD),
+        surfaceTintColor: Colors.transparent,
+        barrierColor: const Color(0x52180E1E),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide(color: colors.outlineVariant),
+        ),
+        titleTextStyle: TextStyle(
+          color: colors.onSurface,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+        ),
+        contentTextStyle: TextStyle(
+          color: colors.onSurface,
+          fontSize: 14,
+          height: 1.5,
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        modalBarrierColor: Color(0x52180E1E),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        elevation: 2,
+        backgroundColor: dark
+            ? const Color(0xFF2A2035)
+            : const Color(0xFFFFF4F8),
+        contentTextStyle: TextStyle(color: colors.onSurface, fontSize: 14),
+        actionTextColor: colors.onSecondaryContainer,
+        closeIconColor: colors.onSurfaceVariant,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(
+            color: dark ? const Color(0xFF4E395E) : const Color(0xFFF2C6D8),
+          ),
+        ),
+      ),
       cardTheme: CardThemeData(
         color: card,
         elevation: 0,

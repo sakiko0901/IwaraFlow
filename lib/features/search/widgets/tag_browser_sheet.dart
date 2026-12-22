@@ -54,6 +54,7 @@ class _TagBrowserSheetState extends State<TagBrowserSheet> {
             top: false,
             child: Column(
               children: [
+                const SakuraSheetHandle(),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 6, 4, 4),
                   child: Row(
